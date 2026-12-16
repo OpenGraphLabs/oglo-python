@@ -1,29 +1,41 @@
 # Candidate status
 
-This is a development candidate, not a fleet deployment approval. It integrates
-upstream JSONL recording with a bounded storage worker and signed firmware
-preparation. See [managed updates](10_managed_firmware.md).
+This development candidate includes USB streaming, JSONL recording with a
+bounded storage worker and [managed firmware updates](10_managed_firmware.md).
+Full fleet qualification remains open.
 
-This checkout is `0.1.0rc8.dev6`, a build for evaluation. Find published packages on
+This checkout is `0.1.0rc8.dev8`, a build for evaluation. Find published packages on
 [GitHub Releases](https://github.com/OpenGraphLabs/oglo-python/releases).
 See the [changelog](../CHANGELOG.md) for changes and
 [compatibility](06_compatibility.md) for supported versions.
 
-The generic installer and compatibility-based setup are described in
-[automatic firmware updates](10_managed_firmware.md); it requires no device list.
-[Current validation](validation/2026-09-23-compatible-firmware.md) distinguishes
-installed-device checks from simulated failure tests.
+## Recording and USB validation
+
+On one right-hand RDR-02 glove running 0.9.26 with CONFIG schema 6 on
+macOS, the SDK preview callback ran at 18.91 Hz on the public dev6 build
+and 249.88 Hz on the fixed candidate in consecutive 15-second CLEAN
+recordings. The 99th percentile of callback intervals fell from 54.76 ms
+to 4.77 ms. Process CPU time rose from 1.02 s to 1.78 s. Each run had zero
+recorded sequence gaps. These measurements describe the callback, not a
+display refresh rate.
+
+A separate 12-second recording with the fixed candidate passed replay and
+software reconnect. Across its two recordings, the fixed candidate saved
+23,625 samples. Device drop and missed deadline counters did not increase.
+The calibration recipe was unchanged. Firmware preparation was disabled.
+These short tests used the candidate code before the release version change.
+They do not qualify a pair, a cable unplug, long recordings or field use.
 
 ## Firmware status
 
-The bundled target is the signed **0.9.18** image since 2026-10-04
-(`oglo-hardware` tag `fw/rdr02-tia/v0.9.18`), and 0.9.17 was added to the
-accepted source images alongside stock 0.9.16. **No device has been updated to
-0.9.18 by this SDK**, and no fleet or field measurement has run on it. Every
-result in this section was recorded with 0.9.17 and does not transfer to 0.9.18.
-0.9.18 changes the IMU sample rate only, so recordings and host code are
-unaffected: see
-[0.9.18 IMU ODR](https://github.com/OpenGraphLabs/oglo-hardware/blob/main/docs/firmware-0.9.18-imu-odr.md).
+The SDK bundles signed **0.9.25** firmware. Automatic preparation selects
+a verified update target and refuses to downgrade a glove already running a
+newer version. For example, when the selected target is 0.9.25, use
+[SDK-only installation](../README.md#install) to collect from a glove on
+0.9.26. The SDK release does not change the firmware channel.
+
+See the [historical updater validation](validation/2026-09-23-compatible-firmware.md)
+for the scope of the earlier physical update tests.
 
 The firmware this SDK shipped through `0.1.0rc8.dev2` was the signed 0.9.17
 application from `oglo-hardware` tag `fw/rdr02-tia/v0.9.17`. The
@@ -53,7 +65,7 @@ A newly attached R-00025 also completed the migration using the installed common
 package with no device list, policy or serial argument. Its 120.012-second
 recording delivered tactile/IMU/magnetometer packets at 250.1/500.2/125.0 Hz with
 zero counted loss, preserved CONFIG/ZERO and passed three software reopen cycles
-without rewriting firmware. See the current validation report above for exact
+without rewriting firmware. See the historical validation report above for exact
 image hashes and evidence scope.
 
 These are short Mac tests. Linux/Zed application-update recovery, two-hand long
@@ -66,11 +78,12 @@ firmware version and [acceptance report](07_acceptance.md) with the results.
 
 ## Evaluate the package
 
-For the published common package with automatic firmware preparation, run this
-once in the Python environment used by your collection program (macOS/Linux):
+Use the [SDK-only installation](../README.md#install) to keep existing firmware.
+To enable automatic firmware preparation, run the following in the Python
+environment used by your collection program (macOS/Linux).
 
 ```bash
-curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev6/install.py | python -
+curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev8/install.py | python -
 ```
 
 The download/check/install steps below are an alternative for manually evaluating
@@ -86,10 +99,11 @@ You need to sign in to GitHub. Artifacts expire after 90 days, so keep a local
 copy. Older runs may not include the package-upload step.
 
 ```text
-oglo-0.1.0rc8.dev6-py3-none-any.whl   SDK to install
-oglo-0.1.0rc8.dev6.tar.gz            matching source, docs, and examples
-handoff.json                  source commit and CI run
-SHA256SUMS.txt                 file checksums
+oglo-0.1.0rc8.dev8-py3-none-any.whl   SDK to install
+oglo-0.1.0rc8.dev8.tar.gz            matching source, docs, and examples
+install.py                          installer pinned to this wheel
+handoff.json                        source commit and CI run
+SHA256SUMS.txt                       file checksums
 ```
 
 ### 2. Check the files
@@ -128,7 +142,7 @@ Activate it with `source .venv/bin/activate` on macOS/Linux, or
 `.venv\Scripts\Activate.ps1` in Windows PowerShell. Then:
 
 ```bash
-python -m pip install ./oglo-0.1.0rc8.dev6-py3-none-any.whl
+python -m pip install ./oglo-0.1.0rc8.dev8-py3-none-any.whl
 python -c "import oglo; print(oglo.__version__)"
 oglo --help
 ```
@@ -136,8 +150,8 @@ oglo --help
 ### 4. Open the matching examples
 
 ```bash
-python -m tarfile -e oglo-0.1.0rc8.dev6.tar.gz .
-cd oglo-0.1.0rc8.dev6
+python -m tarfile -e oglo-0.1.0rc8.dev8.tar.gz .
+cd oglo-0.1.0rc8.dev8
 ```
 
 Follow the included README. Run examples from this extracted folder so they match

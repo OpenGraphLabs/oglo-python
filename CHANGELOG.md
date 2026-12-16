@@ -3,6 +3,26 @@
 User-facing changes by version. Version numbers follow
 [Semantic Versioning](https://semver.org/) and [PEP 440](https://peps.python.org/pep-0440/).
 
+## 0.1.0rc8.dev8 - Recording and USB reliability
+
+- Recording prepares the initial file before streaming and reserves the reader
+  until capture ends. Preview callbacks and older iterators cannot drain samples.
+- USB streaming reads available data without waiting for a large buffer to fill.
+  Preview callbacks can run more frequently. Keep them short.
+- The stream stays stopped from the final status check until publication.
+  A failed final device command preserves accepted samples as a partial episode
+  when storage is available. A failed preview restart exposes the completed
+  recording through `published_path`.
+- `record(..., resume_stream=False)` keeps a caller-supplied glove quiet until
+  the next read. Studio uses this while validating and sealing a recording.
+- Recording checks sequence numbers, clocks, device counters and saved metadata
+  before reporting success. USB start failures include the board's error.
+- Managed updates use the selected signed release for the transfer decision,
+  recovery, reboot verification and inventory. A newer installed image cannot
+  be replaced by an older selected target.
+- `oglo acceptance` skips automatic firmware updates on initial connection and
+  reconnect so the check measures the firmware already present.
+
 ## 0.1.0rc8.dev6 - `oglo recover`
 
 - New `oglo recover` command for the two kinds of glove automatic updates cannot

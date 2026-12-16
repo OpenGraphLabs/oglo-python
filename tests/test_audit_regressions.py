@@ -55,7 +55,8 @@ def test_pair_example_stops_peer_before_waiting_for_executor(monkeypatch):
     def glove(side):
         return SimpleNamespace(info=SimpleNamespace(side=side, serial=side, channels=[]),
                                stop=lambda: stopped.append(side), close=lambda: closed.append(side))
-    def record(path, seconds, *, glove, stop_event):
+    def record(path, seconds, *, glove, stop_event, resume_stream):
+        assert resume_stream is False
         if glove.info.side == 'left':
             started.set()
             assert stop_event.wait(2), 'peer failure was hidden behind left future'

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, Iterator, List, Optional
 
@@ -315,7 +316,8 @@ class Demux:
             out[name] = items
         return out
 
-    def iterate(self, name: str, *, timeout: Optional[float] = None) -> Iterator[Any]:
+    def iterate(self, name: str, *, timeout: Optional[float] = None,
+                access=nullcontext) -> Iterator[Any]:
         """Yield from one stream, pumping the transport when it runs dry.
 
         `timeout` is seconds of silence before `StopIteration`. `None` means block
@@ -324,17 +326,14 @@ class Demux:
         stream: Stream = getattr(self, name)
         last = time.monotonic()
         while True:
-            item = stream.pop()
-            if item is not None:
-                last = time.monotonic()
-                yield item
-                continue
-            routed = self.pump()
-            # A poll may have routed only other modalities. Check the requested
-            # queue again before applying its silence deadline; tying timeout to
-            # ``pump()==0`` made a dead tactile producer block forever while IMU
-            # packets continued to arrive normally.
-            item = stream.pop()
+            # Check ownership and consume atomically on *each* poll, even for
+            # iterators created before record(). Never hold a lock over yield.
+            with access():
+                item = stream.pop()
+                if item is None:
+                    routed = self.pump()
+                    # Other modalities may be active while this one is silent.
+                    item = stream.pop()
             if item is not None:
                 last = time.monotonic()
                 yield item

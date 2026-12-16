@@ -120,17 +120,47 @@ def test_live_firmware_comparison_is_numeric_and_exact(text, value):
     assert _version_tuple(text) == value
 
 
+def test_acceptance_never_enters_updater_even_if_enabled(tmp_path, monkeypatch):
+    from oglo import _firmware_package, _firmware_channel, firmware
+    from oglo.acceptance import _check_logical_reconnect
+
+    attempts = []
+    monkeypatch.delenv("OGLO_FIRMWARE_POLICY", raising=False)
+    monkeypatch.setattr(_firmware_package, "auto_update_enabled", lambda: True)
+    monkeypatch.setattr(_firmware_channel, "fetch_current", lambda: None)
+    monkeypatch.setattr(oglo, "_targets_v2", lambda *args: False, raising=False)
+    monkeypatch.setattr(oglo, "list_candidates", lambda: [])
+
+    def missing():
+        raise RuntimeError("no test glove")
+
+    def prepare(*args, **kwargs):
+        attempts.append(kwargs)
+        raise RuntimeError("unexpected update attempt")
+
+    monkeypatch.setattr(oglo, "find_port", missing)
+    monkeypatch.setattr(firmware, "connect_prepared", prepare)
+    for single in (True, False):
+        report = run_acceptance(AcceptanceConfig(output_root=tmp_path, single=single),
+                                sdk=oglo, sink=StringIO())
+        assert report.failed
+    _check_logical_reconnect(report, ["OGLO-L-TEST01"], oglo)
+    assert attempts == []
+
+
 @pytest.mark.parametrize("single", [False, True])
 def test_connection_failure_still_leaves_a_machine_readable_report(tmp_path, single):
     class BrokenSdk:
         __version__ = "test"
 
         @staticmethod
-        def connect_pair():
+        def connect_pair(*, firmware_policy):
+            assert firmware_policy is False
             raise RuntimeError("no gloves")
 
         @staticmethod
-        def connect(*, transport):
+        def connect(*, transport, firmware_policy):
+            assert firmware_policy is False
             assert transport == "usb"
             raise RuntimeError("no glove")
 
@@ -142,7 +172,7 @@ def test_connection_failure_still_leaves_a_machine_readable_report(tmp_path, sin
     )
     assert report.failed
     name = "connect single USB glove" if single else "connect left/right USB pair"
-    assert any(c.name == name and c.verdict == FAIL for c in report.checks)
+    assert any(c.name == name and c.verdict == FAIL and "no glove" in c.detail for c in report.checks)
     data = json.loads((report.run_dir / "acceptance-report.json").read_text())
     assert data["result"] == FAIL
 
@@ -341,7 +371,8 @@ def test_interrupted_pair_recording_cancels_workers_before_waiting_for_shutdown(
     started = threading.Event()
     finished = []
 
-    def record(path, seconds, *, glove, stop_event):
+    def record(path, seconds, *, glove, stop_event, resume_stream):
+        assert resume_stream is False
         started.set()
         assert stop_event.wait(2.0), "acceptance did not cancel its recording workers"
         finished.append(glove.info.side)
@@ -370,7 +401,8 @@ def test_either_failed_hand_cancels_the_other_recording(tmp_path, failed_side):
     peer_started = threading.Event()
     peer_cancelled = []
 
-    def record(path, seconds, *, glove, stop_event):
+    def record(path, seconds, *, glove, stop_event, resume_stream):
+        assert resume_stream is False
         glove.running = True
         if glove.info.side == failed_side:
             assert peer_started.wait(2.0)
@@ -395,6 +427,34 @@ def test_either_failed_hand_cancels_the_other_recording(tmp_path, failed_side):
     assert f"{failed_side} stream stalled" in report.checks[-1].detail
 
 
+@pytest.mark.parametrize("complete", [False, True])
+def test_stop_error_never_masks_recording_outcome_or_saved_path(tmp_path, complete):
+    from oglo.acceptance import _record_replay_pair
+    episode = tmp_path / "ep_0001"
+    failure = oglo.RecordError("primary error")
+    failure.partial_episode = episode
+    if complete:
+        failure.published_path = episode
+    glove = SimpleNamespace(info=SimpleNamespace(side="left"), running=False)
+
+    def stop():
+        if glove.running:
+            raise OSError("secondary stop failure")
+
+    def record(*args, **kwargs):
+        glove.running = True
+        raise failure
+
+    glove.stop = stop
+    report = AcceptanceReport(tmp_path, AcceptanceConfig(), "test")
+    _record_replay_pair(report, [glove], 2, tmp_path / "recordings",
+                        SimpleNamespace(record=record), label="record")
+    result = report.checks[-1]
+    assert result.verdict == FAIL and "primary error" in result.detail
+    assert "secondary" not in result.detail
+    assert ("published=" if complete else "partial=") + str(episode) in result.detail
+
+
 @pytest.mark.parametrize("early_side", ["left", "right"])
 def test_pair_recording_stops_each_hand_before_peer_wait_and_replay(tmp_path, early_side):
     import threading
@@ -414,8 +474,9 @@ def test_pair_recording_stops_each_hand_before_peer_wait_and_replay(tmp_path, ea
                 early_stopped.set()
         glove.stop = stop
 
-    def record(path, seconds, *, glove, stop_event):
-        # Public record() resumes a caller-owned glove when it returns.
+    def record(path, seconds, *, glove, stop_event, resume_stream):
+        assert resume_stream is False
+        # Exercise an adapter that leaves a stream running anyway.
         glove.running = True
         if glove.info.side != early_side:
             peer_saw_stopped.append(early_stopped.wait(1.0))

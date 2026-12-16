@@ -980,8 +980,10 @@ class Collection:
         failure = None
         try:
             with ThreadPoolExecutor(max_workers=len(self.gloves)) as pool:
+                # No reader runs while the other hand finishes, video is sealed
+                # and the inventory is checked. The preview monitors restart USB.
                 futures = [pool.submit(oglo.record, folder / "gloves" / g.info.side,
-                                       glove=g, stop_event=stop,
+                                       glove=g, stop_event=stop, resume_stream=False,
                                        on_tactile=lambda frame, side=g.info.side, info=g.info:
                                        self._observe_tactile(side, frame, info)) for g in self.gloves]
                 while not stop.wait(0.05):
@@ -991,9 +993,9 @@ class Collection:
                     try:
                         entry["episode"] = future.result().relative_to(folder).as_posix()
                     except BaseException as exc:
-                        partial = getattr(exc, "partial_episode", None)
-                        if partial:
-                            entry["episode"] = Path(partial).relative_to(folder).as_posix()
+                        saved = getattr(exc, "published_path", None) or getattr(exc, "partial_episode", None)
+                        if saved:
+                            entry["episode"] = Path(saved).relative_to(folder).as_posix()
                         failure = failure or f"{type(exc).__name__}: {exc}"
             manifest["camera"] = self.camera.finish() if self.camera else {}
             if failure:

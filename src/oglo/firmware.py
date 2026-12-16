@@ -145,7 +145,7 @@ def supervise(argv, *, lease_fds, directory, timeout, on_event=None, env=None):
 def _prepare_locked(policy, devices, *, on_event=None, serials=None, count=None):
     if sys.platform not in ('darwin', 'linux'):
         raise FirmwareError('managed application update is currently supported on macOS/Linux only')
-    load_bundle(policy.bundle)  # reject packages before acquiring/opening any device
+    load_bundle(policy.bundle, expect=policy.expected_bundle)  # before acquiring/opening any device
     leases = {}
     directory = state_directory() / 'attempts' / uuid.uuid4().hex
     directory.mkdir(parents=True, mode=0o700)
@@ -180,6 +180,8 @@ def _prepare_locked(policy, devices, *, on_event=None, serials=None, count=None)
             leases = selected_leases
         elif {r['serial'] for r in results} != {d['serial'] for d in devices}:
             raise FirmwareError('worker did not verify all selected devices')
+        if any(not _verified_target(r, policy) for r in results):
+            raise FirmwareError('worker did not verify the selected firmware target')
         return results, leases
     except BaseException as exc:
         for lease in leases.values():
@@ -222,7 +224,7 @@ def connect_prepared(policy, *, serials=None, port=None, count=1, timeout=10):
             result = next(r for r in results if r['serial'] == device['serial'])
             glove = _connect_usb_port(find_device(device), timeout=timeout, _lease=leases[device['serial']])
             gloves.append(glove)
-            fresh = snapshot(glove._t._s, device)
+            fresh = snapshot(glove._t._s, device, policy.sources)
             compare_preserved(result['after'], fresh)
             if fresh['fwinfo'] != result['after']['fwinfo']:
                 raise FirmwareError('running image changed during handoff to capture')
@@ -265,6 +267,21 @@ def observed_devices(policy):
     return devices
 
 
+def _observed_firmware(entry):
+    after = entry.get('after')
+    info = after.get('fwinfo') if isinstance(after, dict) else None
+    return info if isinstance(info, dict) else {}
+
+
+def _verified_target(entry, policy):
+    info = _observed_firmware(entry)
+    return (entry.get('state') == 'verified'
+            and entry.get('policy_sha256') == policy.sha256
+            and entry.get('target_sha256') == policy.target_sha256
+            and info.get('fw_rev') == policy.target_version
+            and info.get('running_image_sha256') == policy.target_sha256)
+
+
 def inventory(policy=True):
     """Saved observations, not a claim that unplugged devices are currently healthy."""
     policy = resolve_policy(policy)
@@ -274,10 +291,12 @@ def inventory(policy=True):
     for device in observed_devices(policy):
         entry = read_journal(identity(device))
         same_policy = entry and entry.get('policy_sha256') == policy.sha256
+        if same_policy and entry['state'] == 'verified':
+            same_policy = _verified_target(entry, policy)
         rows.append({**device, 'state': entry['state'] if same_policy else 'not_verified_for_policy',
                      'observed_at': entry.get('updated_at') if same_policy else None,
                      'verified_at': entry.get('updated_at') if same_policy and entry['state'] == 'verified' else None,
-                     'running_image_sha256': entry.get('after', {}).get('fwinfo', {}).get('running_image_sha256') if same_policy else None})
+                     'running_image_sha256': _observed_firmware(entry).get('running_image_sha256') if same_policy else None})
     return {'schema': 1, 'policy_id': policy.policy_id, 'policy_sha256': policy.sha256, 'devices': rows,
             'scope': 'observed_devices_only' if policy.compatible else 'explicit_inventory',
             'all_verified_in_saved_history': bool(rows) and all(r['state'] == 'verified' for r in rows)}
@@ -286,7 +305,6 @@ def inventory(policy=True):
 def merge_inventory(policy, reports):
     """Reconcile exported history without importing it into trusted recovery state."""
     from datetime import datetime
-    from ._firmware_package import RUNNING_SHA
     policy = resolve_policy(policy)
     if policy is None:
         raise FirmwareError('an explicit firmware policy is required')
@@ -328,7 +346,7 @@ def merge_inventory(policy, reports):
                     raise ValueError('timezone is missing')
             except (ValueError, TypeError, KeyError, AttributeError) as exc:
                 raise FirmwareError('inventory observation needs an explicit timezone') from exc
-            if state == 'verified' and (row.get('running_image_sha256') != RUNNING_SHA or row.get('verified_at') != row.get('observed_at')):
+            if state == 'verified' and (row.get('running_image_sha256') != policy.target_sha256 or row.get('verified_at') != row.get('observed_at')):
                 raise FirmwareError('verified export lacks the approved runtime hash and time')
             # A newer failure supersedes an older success. Tied conflicting
             # observations fail closed rather than arbitrarily choosing a host.

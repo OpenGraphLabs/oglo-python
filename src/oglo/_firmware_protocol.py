@@ -93,7 +93,7 @@ def snapshot(port, expected, approved=None):
     # answers for every release this SDK knows, which is what a post-update
     # re-read needs.
     allowed = accepted_sources() if approved is None else dict(approved)
-    if allowed.get(info.fw_rev) != running:
+    if info.fw_rev not in allowed or allowed[info.fw_rev] != running:
         raise FirmwareError(f'firmware {info.fw_rev}/{running} is outside the approved migration; no reinstall or downgrade')
     zero = io.query('GET ZERO', '#TZERO ')
     if set(zero) != ZERO_FIELDS or zero.get('count') != 80:

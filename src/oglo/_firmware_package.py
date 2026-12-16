@@ -20,8 +20,7 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaQPeZy9FP2htR+bFEJLP/hE5KohX
 OIw/oWCZrADOjiV59AUtZuD3yXTimjGaQZGIPieWOcu2qNl7qGco9JVnUQ==
 -----END PUBLIC KEY-----
 '''
-# Only reviewed migrations are supported. The target is the bundled image; the
-# sources are the exact released images a glove may be running before it.
+# Reviewed wheel identity and the exact running images accepted as sources.
 VERSION = '0.9.25'
 FILE_SHA = '3e9d2f1e3c8d085c19ffd345f2f34572f7c5ce65164d2c3b9ef52148ca408d63'
 RUNNING_SHA = 'd024e7296cec141ce1f02fbcdbd787895bb2da6fa2ad4808d80c174b85e6bbb4'
@@ -78,6 +77,16 @@ class FirmwarePolicy:
     sha256: str
     bundle: Path
     devices: tuple
+    # Legacy inventory policies remain pinned to the reviewed offline release.
+    # Runtime policies freeze the signed target and source set used in the digest.
+    target_version: str = VERSION
+    file_sha256: str = FILE_SHA
+    target_sha256: str = RUNNING_SHA
+    sources: tuple = tuple(FROM_IMAGES.items()) + ((VERSION, RUNNING_SHA),)
+
+    @property
+    def expected_bundle(self):
+        return self.target_version, self.file_sha256, self.target_sha256
 
     @property
     def compatible(self):
@@ -137,12 +146,18 @@ def accepted_sources(target=None) -> dict:
     sources.setdefault(VERSION, RUNNING_SHA)
     try:
         from ._firmware_channel import known_releases
-        sources.update(known_releases())
+        for version, running in known_releases().items():
+            if VERSION_RE.fullmatch(version) and SHA256_RE.fullmatch(running):
+                sources.setdefault(version, running)
     except Exception:
         # A missing or unreadable cache must never widen or block the floor.
         pass
     if target is not None:
         version, running = target
+        # A prior verified release can be newer than today's offline/channel
+        # selection. Knowing that image must never authorize a downgrade.
+        sources = {v: sha for v, sha in sources.items()
+                   if sha != running and version_tuple(v) < version_tuple(version)}
         sources[version] = running
     return sources
 
@@ -175,7 +190,8 @@ def current_policy():
              'target_version': version,
              'target_sha256': running, 'file_sha256': file_sha}
     return FirmwarePolicy(None, f'oglo-compatible-{version}-v2', digest(rules),
-                          directory, ())
+                          directory, (), version, file_sha, running,
+                          tuple(rules['from_sha256_accepted'].items()))
 
 
 def bundled_policy():
@@ -212,7 +228,8 @@ def configure_auto_update(enabled):
     if enabled:
         if sys.platform not in ('darwin', 'linux'):
             raise FirmwareError('automatic firmware updates require macOS/Linux')
-        load_bundle(bundled_policy().bundle)
+        policy = bundled_policy()
+        load_bundle(policy.bundle, expect=policy.expected_bundle)
     path = settings_path()
     atomic_json(path, {'schema': 1, 'enabled': enabled, 'environment': str(Path(sys.prefix).resolve())})
     return path

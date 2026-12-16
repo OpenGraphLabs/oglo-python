@@ -191,7 +191,7 @@ def run_acceptance(
         sink=sink,
     )
     print(f"Acceptance artifacts: {run_dir}", file=sink)
-    print("Default checks do not change calibration or stream settings.", file=sink)
+    print("Acceptance skips automatic firmware updates. Default checks preserve calibration and stream settings.", file=sink)
     if config.mutations:
         print("Reversible RAW/CLEAN/rate changes are ENABLED.", file=sink)
     if config.zero:
@@ -203,9 +203,9 @@ def run_acceptance(
     try:
         try:
             if config.single:
-                gloves = [sdk.connect(transport="usb")]
+                gloves = [sdk.connect(transport="usb", firmware_policy=False)]
             else:
-                left, right = sdk.connect_pair()
+                left, right = sdk.connect_pair(firmware_policy=False)
                 gloves = [left, right]
         except Exception as exc:
             report.add(
@@ -939,14 +939,23 @@ def _record_replay_pair(
 
     def record_and_stop(glove: Any) -> Path:
         try:
-            return Path(sdk.record(
-                root / glove.info.side, seconds, glove=glove, stop_event=stop_event
+            episode = Path(sdk.record(
+                root / glove.info.side, seconds, glove=glove, stop_event=stop_event,
+                resume_stream=False,
             ))
-        finally:
-            # record() resumes caller-owned gloves. Stop in this worker before
-            # waiting for the other hand or replaying files on the main thread;
-            # both can otherwise leave a transmitting glove without a reader.
+        except BaseException:
+            # The cable may already be gone. Keep the capture error and its path.
+            try:
+                glove.stop()
+            except Exception:
+                pass
+            raise
+        # Also quiet adapters that keep transmitting after a successful take.
+        try:
             glove.stop()
+        except Exception as exc:
+            raise RuntimeError(f"episode saved at {episode} but stop failed: {exc}") from exc
+        return episode
 
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -964,11 +973,13 @@ def _record_replay_pair(
                 stop_event.set()
                 raise
     except Exception as exc:
+        published = getattr(exc, "published_path", None)
         partial = getattr(exc, "partial_episode", None)
+        location = f"published={published}" if published else (f"partial={partial}" if partial else "")
         report.add(
             label,
             FAIL,
-            f"{type(exc).__name__}: {exc}" + (f"; partial={partial}" if partial else ""),
+            f"{type(exc).__name__}: {exc}" + (f" ({location})" if location else ""),
         )
         return
 
@@ -1016,7 +1027,8 @@ def _check_logical_reconnect(report: AcceptanceReport, serials: Sequence[str], s
     for serial in serials:
         glove = None
         try:
-            glove = sdk.connect(serial=serial, transport="usb", timeout=10.0)
+            glove = sdk.connect(serial=serial, transport="usb", timeout=10.0,
+                                firmware_policy=False)
             ok = glove.info.serial == serial
             report.add(
                 f"logical reconnect {serial}",

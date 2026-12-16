@@ -62,6 +62,10 @@ class DisconnectedError(UsbError):
     """The glove disconnected during a session."""
 
 
+class StreamStartError(UsbError):
+    """The board explicitly refused to begin a stream."""
+
+
 class PortBusyError(UsbError):
     """Another process owns the USB port."""
 
@@ -288,6 +292,7 @@ class UsbTransport:
         self._s = serial_like
         self._owns = owns_port
         self._buf = b""
+        self._awaiting_stream = False
         self._caps: Optional[Capabilities] = None
         self._info: Optional[Info] = None
         self._streaming = False
@@ -449,6 +454,7 @@ class UsbTransport:
         """
         self.send(_HANDSHAKE_STOP)
         self._streaming = False
+        self._awaiting_stream = False
         if drain:
             time.sleep(drain)  # let a stopped stream finish draining before we read text
         self._s.reset_input_buffer()
@@ -510,12 +516,14 @@ class UsbTransport:
             self.dropped = StreamCounters()
         self._s.reset_input_buffer()
         self.send("STREAM TAG ON")
+        self._awaiting_stream = True
         self._streaming = True
         self._start_link_keepalive()
         return "tagged"
 
     def stop(self) -> None:
         self.send("STREAM TAG OFF")
+        self._awaiting_stream = False
         self._streaming = False
 
     def drain(self, settle: float = 0.2) -> None:
@@ -534,6 +542,60 @@ class UsbTransport:
             pass
         self._buf = b""
 
+    def _check_stream_reply(self) -> bool:
+        """Consume only leading text. A TAG header ends reply parsing permanently.
+
+        Some readers go straight to binary. Never search a payload for an error
+        string or perform a second read that could consume the first sample.
+        """
+        while self._buf:
+            magic = self._buf.find(w.TAG_MAGIC)
+            newline = self._buf.find(b"\n")
+            if magic >= 0 and (newline < 0 or magic < newline):
+                self._awaiting_stream = False
+                return True
+            if newline < 0:
+                # Retain a fragmented reply, but bound garbage before the first TAG.
+                if len(self._buf) > 1024:
+                    self._buf = self._buf[-1:]
+                return False
+            line = self._buf[:newline].strip()
+            self._buf = self._buf[newline + 1:]
+            if line == b"#ERR" or line.startswith(b"#ERR "):
+                self._awaiting_stream = False
+                self._streaming = False
+                raise StreamStartError(f"STREAM TAG ON rejected: {line.decode('ascii', 'replace')}")
+            if line.lower() == b"#stream tag on":
+                self._awaiting_stream = False
+                return True
+        return False
+
+    def _queued_bytes(self) -> Optional[int]:
+        # Some adapters only implement SerialLike. On a failed ioctl let the
+        # normal read path report a disconnect with its original exception.
+        try:
+            waiting = getattr(self._s, "in_waiting", None)
+        except (OSError, NotImplementedError):
+            return None
+        return waiting if isinstance(waiting, int) and waiting >= 0 else None
+
+    def _read_stream(self, size: int) -> bytes:
+        # A timed pyserial read waits for the requested length or the timeout.
+        # At glove rates an 8192-byte request batches about 50 ms of samples.
+        # Wait only for the first byte, then collect whatever is already queued.
+        if size <= 1:
+            return self._read(size)
+        ready = self._queued_bytes()
+        if ready is None:
+            return self._read(size)
+        if ready:
+            return self._read(min(size, ready))
+        first = self._read(1)
+        if not first:
+            return first
+        ready = self._queued_bytes()
+        return first + self._read(min(size - 1, ready)) if ready else first
+
     def poll(self, size: int = 8192) -> List[Any]:
         """Read what is available and decode it.
 
@@ -541,12 +603,14 @@ class UsbTransport:
         desync, which is why the buffer lives here and not in the caller.
         """
         self._raise_link_keepalive_error()
-        chunk = self._read(size)
+        chunk = self._read_stream(size)
         self._raise_link_keepalive_error()
         received_ns = time.monotonic_ns() if chunk else None
         if chunk:
             self._buf += chunk
         if not self._buf:
+            return []
+        if self._awaiting_stream and not self._check_stream_reply():
             return []
         packets, self._buf, malformed = w.iter_tagged_diagnostic(self._buf)
         self.dropped.malformed_usb += malformed

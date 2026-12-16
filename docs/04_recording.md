@@ -72,17 +72,42 @@ are independent. Pass `clock_domain="your-host"` to `record()` to name the host.
 
 For a live UI, pass `on_tactile=callback` to `oglo.record()`. The callback sees
 the latest tactile frame in each drained batch after recording has accepted the
-batch. It is a lossy preview feed; the saved JSONL contains every accepted row.
-The callback must return quickly and must never read the glove separately.
-Callback errors do not stop the recording.
+batch. It is a lossy preview feed. The saved JSONL contains every accepted row.
+On USB, the SDK reads queued bytes as they arrive. The callback can run as
+often as the tactile sample rate. It runs on the recording thread, so return
+quickly and render or process the latest frame on a separate thread.
+Reading the glove from the callback or
+advancing an existing iterator from another thread during capture raises
+`DeviceError`. Callback errors do not stop the recording. Request a fresh
+iterator after `stop()` or `record()`. Earlier readers cannot consume data from
+the next session.
 
 Pass a `threading.Event()` as `stop_event` and call its `set()` method from another
 thread to stop cleanly. An early stop can be complete but have
 `stop_reason: "cancelled"`; check both fields when duration matters.
 
-Errors preserve partial data with `complete: false`. The exception's
-`partial_episode` gives its path. Keep failed recordings for diagnosis.
-The final `meta.json` is written only after the stream files are ready.
+The recorder prepares an incomplete marker before starting the stream. Its
+storage time is excluded from the capture clocks. An explicit USB start
+rejection such as `#ERR tx_busy` is reported on the first read that receives
+the reply.
+
+The recorder stops streaming once for the final status check and keeps it
+stopped until the files are sealed. A glove opened internally is closed.
+If you supplied the glove, it resumes streaming by default. Use
+`resume_stream=False` when waiting for another glove, checking video or doing
+other work before the next read. The next `read_batch()` or new iterator starts
+a fresh stream. Studio uses this option while validating and sealing a take.
+
+When capture or the final device check fails, the recorder saves accepted rows
+as an incomplete episode if storage permits. A backwards device clock or a
+decrease in a cumulative device counter also prevents a successful result.
+Normal sensor sequence and microsecond rollovers remain supported.
+
+On an exception, check `published_path` first. It identifies a complete episode
+whose preview stream could not resume. Existing error handlers can still use
+`partial_episode` to find the saved directory. Check `meta.json` and replay the
+episode to distinguish complete data from a partial recording or a storage
+failure. No directory is required if nothing was captured.
 
 ## How long you can record
 

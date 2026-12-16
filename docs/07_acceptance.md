@@ -13,7 +13,9 @@ oglo acceptance --single
 ```
 
 The default checks identity, health, streams, short recording/replay, and
-reconnection. It preserves calibration, mode, threshold, and rates.
+reconnection. It preserves calibration, mode, threshold, and rates. Acceptance
+tests the firmware already on the gloves. It skips automatic firmware updates
+on the initial connection and on reconnect, even if enabled for normal capture.
 
 ## Additional checks
 

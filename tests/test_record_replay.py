@@ -548,9 +548,11 @@ def test_record_stops_on_sustained_silence_and_preserves_partial_data(
     info, _ = parse_config({**CFG_V6, "has_mag": has_mag})
     clock = [10.0]
     stop = threading.Event()
+    with glove(n=0) as source:
+        initial_counters = source.dropped
 
     class StallingGlove:
-        dropped = {}
+        dropped = initial_counters
 
         def __init__(self):
             self.info = info
@@ -565,7 +567,8 @@ def test_record_stops_on_sustained_silence_and_preserves_partial_data(
             if self.status_calls > 1 and len(silent) == 3:
                 raise TimeoutError("endpoint stopped answering STATUS too")
             return DeviceStatus(
-                uptime_ms=1000, seq=1, imu_ok=True, mag_ok=True, sensor_ok=True,
+                uptime_ms=1000, seq=1, imu_ok=True, mag_ok=has_mag, mag_required=has_mag,
+                sensor_ok=True,
                 error_flags=0, deadline_misses=0, tag_dropped=0, tag_short_writes=0,
             )
 
@@ -599,6 +602,7 @@ def test_record_stops_on_sustained_silence_and_preserves_partial_data(
         assert meta["complete"] is True
         assert meta["stop_reason"] == "cancelled"
         assert meta["counts"] == {"tactile": 3, "imu": 3, "mag": 3 if has_mag else 0}
+        assert replay(episode).summary()["complete"]
         return
     with pytest.raises(RecordError, match="stream stalled: " + ", ".join(silent)) as caught:
         record(tmp_path, seconds=4500, glove=device, stop_event=stop)
@@ -635,9 +639,11 @@ def test_duration_boundary_drains_bytes_queued_during_host_deschedule(tmp_path, 
 
     info, _ = parse_config(CFG_V6)
     received_ns = 10_200_000_000
+    with glove(n=0) as source:
+        initial_counters = source.dropped
 
     class TailOnlyGlove:
-        dropped = {}
+        dropped = initial_counters
 
         def __init__(self):
             self.info = info
@@ -648,7 +654,7 @@ def test_duration_boundary_drains_bytes_queued_during_host_deschedule(tmp_path, 
 
         def status(self):
             return DeviceStatus(
-                uptime_ms=1000, seq=1, imu_ok=True, mag_ok=True, sensor_ok=True,
+                uptime_ms=1000, seq=1, imu_ok=True, mag_ok=True, sensor_ok=True, mag_required=True,
                 error_flags=0, deadline_misses=0, tag_dropped=0, tag_short_writes=0,
             )
 
@@ -674,9 +680,10 @@ def test_duration_boundary_drains_bytes_queued_during_host_deschedule(tmp_path, 
     # No loop body runs, so only the explicit boundary drain can see the queued tail.
     clock = iter((10.0, 10.0, 10.2, 10.2))
     monkeypatch.setattr(record_module.time, "monotonic", lambda: next(clock))
-    glove = TailOnlyGlove()
-    episode = record(tmp_path, seconds=0.1, glove=glove)
-    assert glove.read_calls == 1
+    device = TailOnlyGlove()
+    episode = record(tmp_path, seconds=0.1, glove=device)
+    assert device.read_calls == 1
+    assert replay(episode).summary()["complete"]
     meta = json.loads((episode / "meta.json").read_text())
     assert meta["complete"] is True
     assert meta["counts"] == {"tactile": 2, "imu": 2, "mag": 2}
