@@ -26,6 +26,7 @@ from ._frame import Frame, ImuSample, MagSample
 from ._jsonl import (make_row, stream_filename, baseline_for, calibration_document,
                      derive_clean, validate_clock)
 from ._replay import Episode, ReplayError
+from ._sdk_guard import capture_session
 from ._wire import classify_seq
 
 SCHEMA = 3
@@ -519,6 +520,7 @@ def _atomic_text(path: Path, text: str) -> None:
             pass
 
 
+@capture_session()
 def record(path: Any, seconds: Optional[float] = None, *, glove: Any = None,
            serial: Optional[str] = None, stop_event: Optional[threading.Event] = None,
            calibration: Optional[Dict[str, Any]] = None,

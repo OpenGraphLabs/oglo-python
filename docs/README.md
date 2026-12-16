@@ -14,6 +14,7 @@ New to OGLO? Start with [installing and reading a glove](../README.md#install).
 | Save or replay data | [Recording and replay](04_recording.md) |
 | Record with a USB webcam | [Webcam + OGLO](../examples/camera_glove/README.md) |
 | Record with an OVISION stereo camera | [OVISION + OGLO](../examples/camera_glove/OVISION.md) |
+| Update the Python package or control release notices | [SDK updates](sdk_updates.md) |
 | Solve a problem | [Troubleshooting](05_troubleshooting.md) |
 | Check supported versions | [Compatibility](06_compatibility.md) |
 | Test physical gloves | [Acceptance checks](07_acceptance.md) |

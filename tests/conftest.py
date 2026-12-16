@@ -16,6 +16,7 @@ def _no_real_firmware_channel(monkeypatch, tmp_path_factory):
     developer's state directory. Tests that mean to exercise the channel point
     it at their own loopback server and reload the module, which overrides this.
     """
+    monkeypatch.setenv("OGLO_SDK_UPDATES", "off")
     monkeypatch.setenv("OGLO_FIRMWARE_CHANNEL_URL", "http://127.0.0.1:1/unused")
     monkeypatch.setenv("OGLO_FIRMWARE_CHANNEL_TIMEOUT", "1")
     monkeypatch.setenv(

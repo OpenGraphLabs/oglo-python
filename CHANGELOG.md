@@ -3,6 +3,18 @@
 User-facing changes by version. Version numbers follow
 [Semantic Versioning](https://semver.org/) and [PEP 440](https://peps.python.org/pep-0440/).
 
+## 0.1.0rc8.dev9 - Python SDK updates
+
+- Installed SDK wheels check for compatible releases after a successful
+  connection. The default mode only notifies, once per new version.
+- Close all gloves and call `oglo.update()` to install a verified wheel in
+  this environment. Restart Python or the notebook kernel to use it.
+- Set `oglo.set_update_mode("off")` to silence checks. Choose `"auto"`
+  to opt into installation at interpreter exit in a virtual environment.
+- SDK updates leave firmware preferences and other packages alone.
+  The SDK now depends on packaging and portalocker for version checks and
+  cross-process capture exclusion.
+
 ## 0.1.0rc8.dev8 - Recording and USB reliability
 
 - Recording prepares the initial file before streaming and reserves the reader

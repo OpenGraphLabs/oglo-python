@@ -77,3 +77,18 @@ After CI passes, its package job provides a wheel, matching source/examples,
 commit details, and checksums. See [package evaluation](docs/08_candidate_status.md#evaluate-the-package).
 
 Contributions are licensed under Apache-2.0.
+
+## Publishing an SDK update
+
+Build the final wheel after editing the version and README. Run
+`python tools/prepare_sdk_release.py dist/*.whl --summary "One short release note"`
+and commit the resulting `sdk-releases.json` change for review. Keep earlier
+compatible releases available when increasing the minimum Python version.
+Never replace a published version. Use a new version for changed bytes.
+
+After merging, download the candidate handoff from the successful main CI job.
+Run `python tools/prepare_sdk_release.py path/to/oglo-VERSION-py3-none-any.whl --check`
+on that exact wheel. Stop if it differs. Publish the five files covered by
+the handoff (including SHA256SUMS.txt) at the matching GitHub release tag.
+The SDK checks the public checksum file as well as the reviewed main-branch
+pin, so a pin alone cannot start an installation.
