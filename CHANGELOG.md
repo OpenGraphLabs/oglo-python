@@ -3,9 +3,7 @@
 User-facing changes by version. Version numbers follow
 [Semantic Versioning](https://semver.org/) and [PEP 440](https://peps.python.org/pep-0440/).
 
-## Unreleased
-
-### Recording and firmware reliability
+## 0.1.0rc8.dev8 - Recording and USB reliability
 
 - Recording prepares the initial file before streaming and reserves the reader
   until capture ends. Preview callbacks and older iterators cannot drain samples.

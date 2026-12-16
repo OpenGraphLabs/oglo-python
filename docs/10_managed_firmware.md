@@ -56,12 +56,20 @@ for the current measured scope.
 
 ## Install once
 
+Use [SDK-only installation](../README.md#install) in a fresh environment
+to keep the firmware already on your gloves. If the selected target is
+0.9.25, managed preparation refuses a glove running 0.9.26. It will not
+downgrade it. The `--no-auto-firmware` installer flag leaves existing settings
+alone. For an environment previously set up for automatic updates, check
+`python -m oglo firmware status` and use `python -m oglo firmware disable`
+to turn them off. An explicit `OGLO_FIRMWARE_POLICY` must be unset separately.
+
 Use **the Python environment that runs your collection program**. The public release
 installer verifies the exact wheel checksum, installs the common SDK and firmware
 extra, then enables automatic updates in that environment:
 
 ```sh
-curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev6/install.py | python -
+curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev8/install.py | python -
 ```
 
 The command requires Python 3.10+, pip, HTTPS access to GitHub and the package index,
@@ -74,7 +82,7 @@ installation and installation itself never flashes a glove.
 For an offline wheel or an existing SDK install:
 
 ```sh
-python -m pip install './oglo-0.1.0rc8.dev6-py3-none-any.whl[firmware]'
+python -m pip install './oglo-0.1.0rc8.dev8-py3-none-any.whl[firmware]'
 python -m oglo firmware enable
 ```
 
@@ -125,7 +133,9 @@ Windows retains normal SDK support, but automatic firmware updates are not suppo
 
 ## Gloves the automatic update cannot reach
 
-Automatic preparation starts only from the exact running images in the table below.
+The table below lists the exact running images bundled or recognized at build
+time. Preparation also checks the selected image and the verified release
+history of this installation.
 A glove on older firmware, or one that enumerates as the ESP32-S3 bootloader
 (`303a:1001`), is restored with `oglo recover` instead. That command writes the same
 signed application through the ROM bootloader and preserves the NVS partition. See
@@ -190,11 +200,11 @@ BLE update or assumption that a version string identifies the executable image.
 
 Those collectors have their own OGLO transport. Installing this SDK or enabling
 its automatic setting does not make their existing adapters call the updater.
-For a supervised 0.9.18 test, stop the collector and other glove apps first,
+For a supervised update, stop the collector and other glove apps first,
 then use this SDK as a separate preparation tool on macOS/Linux:
 
 ```sh
-curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev6/install.py | python -
+curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev8/install.py | python -
 python -m oglo firmware prepare --serial OGLO-L-00001 --serial OGLO-R-00001
 ```
 

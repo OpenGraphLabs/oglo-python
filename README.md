@@ -3,19 +3,30 @@
 Read touch and motion data from OGLO gloves. Record it, replay it, or capture it
 alongside webcam or OVISION video.
 
-> This is the `0.1.0rc8.dev6` development candidate. Managed firmware and
-> JSONL recording are still under physical qualification; fleet rollout is not approved.
+> This is the `0.1.0rc8.dev8` development candidate. Managed firmware and
+> JSONL recording are still under physical qualification. Fleet rollout is pending.
 > See [managed updates](docs/10_managed_firmware.md).
 
 Requires Python 3.10+, firmware 0.9.10+ with schema 6, and a USB data cable.
 
 ## Install
 
-For automatic USB firmware updates on macOS/Linux, run this in the Python
-environment used by your collection program:
+To install the SDK in a fresh Python environment and keep your current
+firmware, run the following command. Use this option if your glove already
+runs 0.9.26 and the selected managed release is still 0.9.25.
 
 ```sh
-curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev6/install.py | python -
+curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev8/install.py | python - --no-auto-firmware
+```
+
+This flag leaves any existing automatic update setting unchanged. See
+[firmware settings](docs/10_managed_firmware.md#install-once) to check or disable it.
+
+To enable automatic USB firmware updates on macOS/Linux, run this in the
+Python environment used by your collection program.
+
+```sh
+curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev8/install.py | python -
 ```
 
 The same SDK serves every lab. Signed firmware is included; no glove list,
