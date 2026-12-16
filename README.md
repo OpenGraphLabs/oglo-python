@@ -3,7 +3,7 @@
 Read touch and motion data from OGLO gloves. Record it, replay it, or capture it
 alongside webcam or OVISION video.
 
-> This is the `0.1.0rc8.dev8` development candidate. Managed firmware and
+> This is the `0.1.0rc8.dev9` development candidate. Managed firmware and
 > JSONL recording are still under physical qualification. Fleet rollout is pending.
 > See [managed updates](docs/10_managed_firmware.md).
 
@@ -16,7 +16,7 @@ firmware, run the following command. Use this option if your glove already
 runs 0.9.26 and the selected managed release is still 0.9.25.
 
 ```sh
-curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev8/install.py | python - --no-auto-firmware
+curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev9/install.py | python - --no-auto-firmware
 ```
 
 This flag leaves any existing automatic update setting unchanged. See
@@ -26,7 +26,7 @@ To enable automatic USB firmware updates on macOS/Linux, run this in the
 Python environment used by your collection program.
 
 ```sh
-curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev8/install.py | python -
+curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev9/install.py | python -
 ```
 
 The same SDK serves every lab. Signed firmware is included; no glove list,
@@ -46,6 +46,26 @@ python -m pip install -e .
 
 On Windows, activate with `.venv\Scripts\Activate.ps1` in PowerShell.
 For a packaged build, use the [download guide](docs/08_candidate_status.md#evaluate-the-package).
+
+## Update the Python SDK
+
+From this release on, installed wheels can check for SDK updates after a
+successful connection. By default, a newer compatible release triggers one
+notice on stderr. No change to your collection script is required.
+
+After closing all gloves, use the same Python interpreter as your experiment.
+
+```python
+import oglo
+oglo.update()
+```
+
+Restart Python or the notebook kernel after an upgrade. To keep a version
+fixed and silence checks, run `oglo.set_update_mode("off")`. To opt into
+installation at interpreter exit in a virtual environment, run
+`oglo.set_update_mode("auto")`. See [SDK updates](docs/sdk_updates.md)
+for the initial upgrade from older SDKs, offline use and installation limits.
+These settings are independent of glove firmware updates.
 
 ## Quick start: record with OGLO Studio
 

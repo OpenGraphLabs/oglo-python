@@ -69,7 +69,7 @@ installer verifies the exact wheel checksum, installs the common SDK and firmwar
 extra, then enables automatic updates in that environment:
 
 ```sh
-curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev8/install.py | python -
+curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev9/install.py | python -
 ```
 
 The command requires Python 3.10+, pip, HTTPS access to GitHub and the package index,
@@ -82,7 +82,7 @@ installation and installation itself never flashes a glove.
 For an offline wheel or an existing SDK install:
 
 ```sh
-python -m pip install './oglo-0.1.0rc8.dev8-py3-none-any.whl[firmware]'
+python -m pip install './oglo-0.1.0rc8.dev9-py3-none-any.whl[firmware]'
 python -m oglo firmware enable
 ```
 
@@ -204,7 +204,7 @@ For a supervised update, stop the collector and other glove apps first,
 then use this SDK as a separate preparation tool on macOS/Linux:
 
 ```sh
-curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev8/install.py | python -
+curl -fsSL https://github.com/OpenGraphLabs/oglo-python/releases/download/v0.1.0rc8.dev9/install.py | python -
 python -m oglo firmware prepare --serial OGLO-L-00001 --serial OGLO-R-00001
 ```
 

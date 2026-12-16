@@ -31,15 +31,21 @@ from ._frame import (FINGERS, R_FRAME_FROM_IMU, CleanStreamError, Frame, ImuSamp
 from ._status import DeviceStatus, StatusError
 from ._record import RecordError, record
 from ._replay import Episode, ReplayError, replay
+from ._sdk_guard import SDKUpdateError, connection as _connection
+from ._sdk_updates import get_update_mode, set_update_mode, update
 from ._usb import (DisconnectedError, NoGloveFound, PortBusyError, UsbError,
                    find_port, list_candidates, open_serial)
 from ._usb import UsbTransport as _UsbTransport
 
-__version__ = "0.1.0rc8.dev8"
+__version__ = "0.1.0rc8.dev9"
 
 __all__ = [
     "connect",
     "connect_pair",
+    "update",
+    "get_update_mode",
+    "set_update_mode",
+    "SDKUpdateError",
     "record",
     "replay",
     "Glove",
@@ -78,6 +84,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+@_connection
 def connect(serial: Optional[str] = None, *, transport: str = "usb",
             port: Optional[str] = None, timeout: float = 6.0, firmware_policy=None) -> Glove:
     """Open one glove by its logical CONFIG serial, not its USB chip identity.
@@ -188,12 +195,13 @@ def _connect_usb_port(device: str, *, timeout: float, _lease=None) -> Glove:
     t = _UsbTransport(port)
     try:
         info, caps = t.read_config(timeout=timeout)
+        return Glove(t, info, caps)
     except BaseException:
         t.close()
         raise
-    return Glove(t, info, caps)
 
 
+@_connection
 def connect_pair(*, timeout: float = 10.0, serials=None, firmware_policy=None) -> Tuple[Glove, Glove]:
     """Open both hands and return them as `(left, right)`.
 

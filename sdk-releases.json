@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "releases": [
+    {
+      "version": "0.1.0rc8.dev9",
+      "sha256": "45a38278463f6a57ce82296f0d54f899c5f80fb846d32fd0ee0163abdc005db0",
+      "size": 849742,
+      "requires_python": ">=3.10",
+      "summary": "Check for SDK releases and install an approved wheel with oglo.update()."
+    }
+  ]
+}

@@ -416,7 +416,7 @@ def _connect_ble_address(address: str):
     transport = BleTransport(address)
     try:
         info, caps = transport.read_config()
+        return Glove(transport, info, caps)
     except BaseException:
         transport.close()
         raise
-    return Glove(transport, info, caps)

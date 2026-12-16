@@ -14,6 +14,7 @@ from typing import Any, Dict, Iterator, Optional, Tuple
 
 from ._config import Capabilities, Info
 from ._frame import Frame, ImuSample, MagSample
+from ._sdk_guard import session_lock
 from ._stream import Demux
 from ._status import DeviceStatus
 from ._usb import StreamStartError
@@ -87,6 +88,7 @@ class Glove:
         self._in_preview = False
         #: Text replies carry across commands; see _await_line.
         self._textbuf = ""
+        self._sdk_session = session_lock()
 
     # -- identity ---------------------------------------------------------------
 
@@ -667,6 +669,7 @@ class Glove:
             self._t.close()
         finally:
             self._started = False
+            self._sdk_session.close()
 
     def __enter__(self) -> "Glove":
         return self

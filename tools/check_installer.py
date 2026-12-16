@@ -23,6 +23,8 @@ def main(installer, wheel):
         env = os.environ.copy()
         env.pop('PYTHONPATH', None)
         env.pop('OGLO_FIRMWARE_POLICY', None)
+        env['OGLO_FIRMWARE_CHANNEL_URL'] = 'http://127.0.0.1:1/unused'
+        env['OGLO_FIRMWARE_CHANNEL_TIMEOUT'] = '1'
         env['OGLO_STATE_DIR'] = str(root / 'state')
         script = '''import importlib.util, sys
 spec = importlib.util.spec_from_file_location('release_installer', sys.argv[1])
@@ -41,6 +43,8 @@ assert load_bundle(p.bundle).image
 print('INSTALLER CHECK PASSED:', oglo.__version__)
 '''
         subprocess.run([str(python), '-c', check], cwd=root, env=env, check=True)
+        from check_sdk_upgrade import check as check_sdk_upgrade
+        check_sdk_upgrade(python, wheel, root.resolve(), env)
 
 
 if __name__ == '__main__':
