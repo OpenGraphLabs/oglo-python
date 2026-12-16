@@ -68,7 +68,7 @@ def test_enable_is_environment_scoped_persistent_and_opens_no_usb(monkeypatch):
 
 
 def test_disable_and_corrupt_settings(monkeypatch):
-    monkeypatch.setattr(pkg, 'load_bundle', lambda _: None)
+    monkeypatch.setattr(pkg, 'load_bundle', lambda _, *, expect: None)
     monkeypatch.setattr(pkg.sys, 'platform', 'linux')
     pkg.configure_auto_update(True)
     pkg.configure_auto_update(False)
@@ -168,8 +168,8 @@ def test_incompatible_second_hand_blocks_first_hand_transfer(monkeypatch, field,
     trace, snapshots = discovered_worker(monkeypatch)
     snapshots[RIGHT['serial']]['fwinfo'][field] = value
     monkeypatch.setattr(protocol.time, 'sleep', lambda _: None)
-    def actual_snapshot(port, expected):
-        return protocol.snapshot(SnapshotPort(snapshots[port.serial]), expected)
+    def actual_snapshot(port, expected, approved):
+        return protocol.snapshot(SnapshotPort(snapshots[port.serial]), expected, approved)
     monkeypatch.setattr(worker, 'snapshot', actual_snapshot)
     with pytest.raises(pkg.FirmwareError):
         worker.run_compatible(pkg.bundled_policy(), [candidate(DEVICE), candidate(RIGHT)], 'incompatible', count=2)
@@ -195,7 +195,7 @@ def test_generic_inventory_merge_preserves_latest_failure(monkeypatch):
 
 def test_persistent_setting_drives_existing_connect_without_code_change(monkeypatch):
     import oglo
-    monkeypatch.setattr(pkg, 'load_bundle', lambda _: None)
+    monkeypatch.setattr(pkg, 'load_bundle', lambda _, *, expect: None)
     monkeypatch.setattr(pkg.sys, 'platform', 'linux')
     pkg.configure_auto_update(True)
     called = []
@@ -245,7 +245,7 @@ def test_generic_parent_keeps_physical_lease_through_logical_handoff(monkeypatch
     from oglo._ownership import DeviceLease
     from oglo._usb import PortBusyError
     monkeypatch.setattr(fw.sys, 'platform', 'linux')
-    monkeypatch.setattr(fw, 'load_bundle', lambda _: None)
+    monkeypatch.setattr(fw, 'load_bundle', lambda _, *, expect: None)
     def supervise(argv, **kwargs):
         request = json.loads(Path(argv[-1]).read_text())
         assert request['policy'] is True and request['serials'] == [RIGHT['serial']]
@@ -253,7 +253,9 @@ def test_generic_parent_keeps_physical_lease_through_logical_handoff(monkeypatch
         for d in (DEVICE, RIGHT):
             with pytest.raises(PortBusyError):
                 DeviceLease(worker.identity(d)).acquire()
-        return [{'serial': RIGHT['serial'], 'usb_serial': RIGHT['usb_serial'], 'state': 'verified'}]
+        return [{'serial': RIGHT['serial'], 'usb_serial': RIGHT['usb_serial'], 'state': 'verified',
+                 'policy_sha256': request['policy_sha256'], 'target_sha256': pkg.RUNNING_SHA,
+                 'after': make_snapshot(RIGHT, target=True)}]
     monkeypatch.setattr(fw, 'supervise', supervise)
     results, leases = fw._prepare_locked(pkg.bundled_policy(), [candidate(DEVICE), candidate(RIGHT)], serials=[RIGHT['serial']], count=1)
     try:
@@ -385,7 +387,156 @@ def test_default_policy_does_not_break_a_ble_connect(monkeypatch):
 
 def test_prepare_all_rejects_partial_worker_success(monkeypatch):
     monkeypatch.setattr(fw.sys, 'platform', 'linux')
-    monkeypatch.setattr(fw, 'load_bundle', lambda _: None)
+    monkeypatch.setattr(fw, 'load_bundle', lambda _, *, expect: None)
     monkeypatch.setattr(fw, 'supervise', lambda *a, **kw: [dict(DEVICE, state='verified')])
     with pytest.raises(pkg.FirmwareError, match='selected physical'):
         fw._prepare_locked(pkg.bundled_policy(), [candidate(DEVICE), candidate(RIGHT)])
+
+
+@pytest.fixture
+def newer_release(monkeypatch):
+    """Real signature, policy, USB snapshot checks and journal. No real device."""
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from oglo import _firmware_channel as channel
+    from test_firmware_channel import bumped, signed_release
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    monkeypatch.setattr(pkg, "PUBLIC_KEY", key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    version = bumped(pkg.VERSION)
+    files, image = signed_release(version, key)
+    channel.remember_release("99.0.0", "a" * 64)
+    channel.reset_cache()
+    monkeypatch.setattr(channel, "_get", files.__getitem__)
+    policy = pkg.current_policy()
+    assert policy.target_sha256 == image[-32:].hex() != pkg.RUNNING_SHA
+    state = make_snapshot(target=True)
+    state["config"]["device_id"] = "oglo-" + DEVICE["usb_serial"]
+    events = []
+
+    def set_image(rev, running):
+        state["config"]["fw_rev"] = state["fwinfo"]["fw_rev"] = rev
+        state["fwinfo"]["running_image_sha256"] = running
+
+    def transfer(port, bundle, progress):
+        assert bundle.image == image
+        events.append("transfer")
+        set_image(bundle.version, bundle.running_sha256)
+        return True
+
+    def open_device(path):
+        events.append("open")
+        return SnapshotPort(state)
+
+    monkeypatch.setattr(worker, "_open_serial_locked", open_device)
+    monkeypatch.setattr(worker, "transfer", transfer)
+    monkeypatch.setattr(worker, "find_device", lambda d: "test")
+    monkeypatch.setattr(worker, "emit", lambda **kwargs: None)
+    monkeypatch.setattr(worker, "basic_health", lambda port: {"test": True})
+    monkeypatch.setattr(worker.time, "sleep", events.append)
+    return policy, events, set_image
+
+
+def test_firmware_cli_reports_the_selected_target_without_opening_usb(newer_release, monkeypatch, capsys):
+    from oglo import cli
+    policy, events, _ = newer_release
+    monkeypatch.setattr(pkg.sys, "platform", "linux")
+    for action in ("enable", "status", "disable", "status"):
+        assert cli.main(["firmware", action]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["bundled_firmware"] == pkg.VERSION != policy.target_version
+        assert report["target_firmware"] == (policy.target_version if report["automatic_updates"] else None)
+        assert report["automatic_updates"] == pkg.auto_update_enabled()
+    assert not events
+
+
+@pytest.mark.parametrize("invalid", ["missing", "version", "fwinfo"])
+def test_incomplete_or_inconsistent_verification_is_not_success(newer_release, invalid):
+    policy, _, _ = newer_release
+    entry, = worker.run_compatible(policy, [candidate(DEVICE)], "upgrade", count=1)
+    if invalid == "missing":
+        entry["after"] = None
+    elif invalid == "fwinfo":
+        entry["after"]["fwinfo"] = None
+    else:
+        entry["after"]["fwinfo"]["fw_rev"] = pkg.VERSION
+    atomic_json(journal_path(worker.identity(DEVICE)), entry)
+    report = fw.inventory(policy)
+    assert not report["all_verified_in_saved_history"]
+    assert report["devices"][0]["state"] == "not_verified_for_policy"
+
+
+def test_selected_release_upgrades_once_and_verifies_inventory(newer_release):
+    policy, events, _ = newer_release
+    key = worker.identity(DEVICE)
+    # A verified earlier release must not prevent the next migration.
+    old = dict(pending_entry(policy), state="verified", policy_sha256="b" * 64,
+               after=make_snapshot(target=True), **DEVICE)
+    atomic_json(journal_path(key), old)
+    first, = worker.run_compatible(policy, [candidate(DEVICE)], "upgrade", count=1)
+    again, = worker.run_compatible(policy, [candidate(DEVICE)], "repeat", count=1)
+    assert first["wrote_image"] and not again["wrote_image"]
+    assert events.count("transfer") == 1
+    assert read_journal(key)["target_sha256"] == policy.target_sha256
+    report = fw.inventory(policy)
+    assert report["devices"][0]["running_image_sha256"] == policy.target_sha256
+    assert fw.merge_inventory(policy, [report])["all_verified_in_saved_history"]
+    report["devices"][0]["running_image_sha256"] = pkg.RUNNING_SHA
+    with pytest.raises(pkg.FirmwareError, match="approved runtime hash"):
+        fw.merge_inventory(policy, [report])
+    # A stale SDK may have recorded a false success for this policy.
+    atomic_json(journal_path(key), dict(again, target_sha256=pkg.RUNNING_SHA,
+                                        after=make_snapshot(target=True)))
+    assert not fw.inventory(policy)["all_verified_in_saved_history"]
+
+
+def test_selected_release_retains_original_pending_backup_and_waits(newer_release, monkeypatch):
+    policy, events, set_image = newer_release
+    monkeypatch.setattr(worker, "transfer", lambda *args: True)  # old image is still running
+    with pytest.raises(pkg.FirmwareError, match="reboot did not produce"):
+        worker.run_compatible(policy, [candidate(DEVICE)], "first")
+    key = worker.identity(DEVICE)
+    pending = read_journal(key)
+    assert pending["state"] == "pending" and pending["target_sha256"] == policy.target_sha256
+    set_image(policy.target_version, policy.target_sha256)
+    events.clear()
+    result, = worker.run_compatible(policy, [candidate(DEVICE)], "retry")
+    assert events[0] == worker.QUIET_SECONDS and events.count(worker.QUIET_SECONDS) == 1
+    assert result["before"] == pending["before"] and not result["wrote_image"]
+    assert read_journal(key)["state"] == "verified"
+
+
+@pytest.mark.parametrize("conflict", ["target", "policy", "needs_attention"])
+def test_unfinished_other_update_never_opens_a_port(newer_release, conflict):
+    policy, events, _ = newer_release
+    entry = pending_entry(policy)
+    if conflict == "policy":
+        entry.update(target_sha256=policy.target_sha256, policy_sha256="f" * 64)
+    elif conflict == "needs_attention":
+        entry["state"] = "needs_attention"
+    atomic_json(journal_path(entry["identity"]), entry)
+    with pytest.raises(pkg.FirmwareError, match="different firmware target|original policy|investigation"):
+        worker.run_compatible(policy, [candidate(DEVICE)], "conflict")
+    assert not events and read_journal(entry["identity"]) == entry
+
+
+@pytest.mark.parametrize("source", ["newer", "same_version_other_image", "unknown"])
+def test_target_change_never_authorizes_downgrade_or_reinstall(newer_release, source):
+    policy, events, set_image = newer_release
+    version, sha = {"newer": ("99.0.0", "a" * 64),
+                    "same_version_other_image": (policy.target_version, pkg.RUNNING_SHA),
+                    "unknown": ("8.0.0", None)}[source]
+    set_image(version, sha)
+    with pytest.raises(pkg.FirmwareError, match="outside the approved migration"):
+        worker.run_compatible(policy, [candidate(DEVICE)], "reject")
+    assert "transfer" not in events and read_journal(worker.identity(DEVICE)) is None
+
+
+def test_replaced_bundle_does_not_survive_selection(newer_release):
+    policy, events, _ = newer_release
+    (policy.bundle / "application.bin").write_bytes(b"changed after selection")
+    with pytest.raises(pkg.FirmwareError, match="invalid signed firmware bundle"):
+        worker.run_compatible(policy, [candidate(DEVICE)], "swapped")
+    assert not events

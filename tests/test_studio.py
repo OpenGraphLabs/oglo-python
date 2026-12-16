@@ -64,8 +64,17 @@ def _wait_for_live(studio, timeout=5):
     raise AssertionError("camera and both glove streams did not become live")
 
 
-def test_record_keep_and_export_complete_source_episode(studio_client, tmp_path):
+def test_record_keep_and_export_complete_source_episode(studio_client, tmp_path, monkeypatch):
     studio, _ = studio_client
+    observed = []
+    validate = studio._validate
+
+    def check_quiet_gloves(*args, **kwargs):
+        observed.append([g._started for g in studio.gloves])
+        validate(*args, **kwargs)
+        observed.append([g._started for g in studio.gloves])
+
+    monkeypatch.setattr(studio, "_validate", check_quiet_gloves)
     assert create_app(studio.root, studio=studio).title == "OGLO Studio"
     status = studio.connect(0)
     assert status["state"] == "ready"
@@ -81,6 +90,8 @@ def test_record_keep_and_export_complete_source_episode(studio_client, tmp_path)
     studio.stop()
     result = _wait_for_result(studio)
     assert result["state"] == "review", result.get("error")
+    assert observed == [[False, False], [False, False]]
+    _wait_for_live(studio)
     episode = result["episodes"][0]
     assert episode["complete"] is True
     assert episode["stop_reason"] == "user_stop"
@@ -673,11 +684,15 @@ def test_realsense_take_without_camera_clock_time_ends_incomplete(studio_client,
     assert "camera-clock time" in result["episodes"][0]["error"]
 
 
-def test_server_rejects_unknown_camera_mode_but_accepts_realsense(tmp_path):
+def test_server_rejects_unknown_camera_mode_but_accepts_realsense(tmp_path, monkeypatch):
     import uvicorn
-    import requests
+    from unittest.mock import Mock
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
 
     studio = Studio(tmp_path / "server-captures")
+    connect = Mock(return_value={"connected": True})
+    monkeypatch.setattr(studio, "connect", connect)
     app = create_app(studio.root, studio=studio)
     config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
     server = uvicorn.Server(config)
@@ -688,12 +703,20 @@ def test_server_rejects_unknown_camera_mode_but_accepts_realsense(tmp_path):
         while not server.started and time.monotonic() < deadline:
             time.sleep(0.02)
         port = server.servers[0].sockets[0].getsockname()[1]
-        base = f"http://127.0.0.1:{port}"
-        bad = requests.post(f"{base}/api/connect", json={"camera_mode": "not-a-mode"})
-        assert bad.status_code == 422
-        accepted = requests.post(f"{base}/api/connect", json={
-            "camera_mode": "realsense", "camera_name": REALSENSE_SERIAL})
-        assert accepted.status_code != 422
+        def post(mode):
+            body = json.dumps({"camera_mode": mode, "camera_name": REALSENSE_SERIAL}).encode()
+            request = Request(f"http://127.0.0.1:{port}/api/connect", data=body,
+                              headers={"Content-Type": "application/json"})
+            with urlopen(request, timeout=5) as response:
+                return response.status
+
+        with pytest.raises(HTTPError) as bad:
+            post("not-a-mode")
+        assert bad.value.code == 422
+        bad.value.close()
+        connect.assert_not_called()
+        assert post("realsense") == 200
+        connect.assert_called_once_with(0, None, None, "realsense", REALSENSE_SERIAL)
     finally:
         server.should_exit = True
         thread.join(timeout=5)

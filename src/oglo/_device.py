@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from numbers import Real
 from typing import Any, Dict, Iterator, Optional, Tuple
 
@@ -15,6 +16,7 @@ from ._config import Capabilities, Info
 from ._frame import Frame, ImuSample, MagSample
 from ._stream import Demux
 from ._status import DeviceStatus
+from ._usb import StreamStartError
 
 #: `SET IMURATE` takes a period in MILLISECONDS, not a rate in Hz.
 _IMU_PERIOD_MIN_MS = 1
@@ -81,6 +83,8 @@ class Glove:
         self._closed = False
         self._recording_lock = threading.Lock()
         self._recording_owner: Optional[int] = None
+        self._read_generation = 0
+        self._in_preview = False
         #: Text replies carry across commands; see _await_line.
         self._textbuf = ""
 
@@ -98,24 +102,48 @@ class Glove:
 
     # -- streams ----------------------------------------------------------------
 
-    def _ensure_started(self) -> None:
+    def _ensure_started(self) -> int:
+        with self._recording_lock:
+            self._start_locked()
+            return self._read_generation
+
+    def _start_locked(self, generation: Optional[int] = None) -> None:
         self._ensure_recording_owner("read samples")
         if self._closed:
             raise DeviceError("this glove is closed; call oglo.connect() to open it again")
+        if generation is not None and generation != self._read_generation:
+            raise DeviceError("the acquisition session changed; request a new reader")
         if not self._started:
             self._demux.start_session(reset_clock=True)
             self._t.start()
             self._started = True
 
+    @contextmanager
+    def _sample_access(self, generation: Optional[int]):
+        # Serialize one read with _begin_recording(), never an entire iterator
+        # or an unbounded wait for samples.
+        with self._recording_lock:
+            self._start_locked(generation)
+            try:
+                yield self._read_generation
+            except StreamStartError:
+                # The refusal arrives on the first poll, after start() returned.
+                self._started = False
+                self._read_generation += 1
+                raise
+
+    def _iterate(self, name: str, timeout: Optional[float]) -> Iterator[Any]:
+        generation = self._ensure_started()
+        return self._demux.iterate(name, timeout=timeout,
+                                   access=partial(self._sample_access, generation))
+
     def tactile(self, *, timeout: Optional[float] = None) -> Iterator[Frame]:
         timeout = _validated_seconds(timeout, "timeout", allow_none=True, allow_zero=True)
-        self._ensure_started()
-        return self._demux.iterate("tactile", timeout=timeout)
+        return self._iterate("tactile", timeout)
 
     def imu(self, *, timeout: Optional[float] = None) -> Iterator[ImuSample]:
         timeout = _validated_seconds(timeout, "timeout", allow_none=True, allow_zero=True)
-        self._ensure_started()
-        return self._demux.iterate("imu", timeout=timeout)
+        return self._iterate("imu", timeout)
 
     def mag(self, *, timeout: Optional[float] = None) -> Iterator[MagSample]:
         timeout = _validated_seconds(timeout, "timeout", allow_none=True, allow_zero=True)
@@ -124,8 +152,7 @@ class Glove:
                 f"{self._info.serial} reports no magnetometer (has_mag=false). "
                 "The slot exists on the wire and is zero-filled; there is nothing to read."
             )
-        self._ensure_started()
-        return self._demux.iterate("mag", timeout=timeout)
+        return self._iterate("mag", timeout)
 
     def _drain_ready(self) -> Dict[str, list]:
         """Compatibility wrapper for old callers. Prefer :meth:`read_batch`."""
@@ -138,10 +165,11 @@ class Glove:
         indefinitely, and a positive timeout waits that many seconds for any sample.
         """
         timeout = _validated_seconds(timeout, "timeout", allow_none=True, allow_zero=True)
-        self._ensure_started()
         deadline = None if timeout is None else time.monotonic() + timeout
+        generation = None
         while True:
-            ready = self._demux.drain_ready()
+            with self._sample_access(generation) as generation:
+                ready = self._demux.drain_ready()
             batch = SampleBatch(
                 tactile=tuple(ready["tactile"]),
                 imu=tuple(ready["imu"]),
@@ -159,12 +187,14 @@ class Glove:
 
     def stop(self) -> None:
         """Stop acquisition while keeping the device connection open."""
-        self._ensure_not_recording("stop streaming")
-        if self._started:
-            self._t.stop()
-            self._started = False
-            self._t.drain()
-            self._demux.start_session(reset_clock=True)
+        with self._recording_lock:
+            self._ensure_not_recording("stop streaming")
+            if self._started:
+                self._t.stop()
+                self._started = False
+                self._read_generation += 1
+                self._t.drain()
+                self._demux.start_session(reset_clock=True)
 
     @property
     def rates_seen(self) -> Dict[str, float]:
@@ -215,6 +245,7 @@ class Glove:
             if self._recording_owner is not None:
                 raise DeviceError("this glove is already being recorded")
             self._recording_owner = threading.get_ident()
+            self._read_generation += 1
 
     def _read_recording_calibration(self) -> Optional[Dict[str, Any]]:
         """Read the existing recipe under recording ownership; never run a sweep."""
@@ -239,6 +270,17 @@ class Glove:
             raise DeviceError(
                 f"cannot {action} from another thread while record() owns this glove"
             )
+        if self._in_preview:
+            raise DeviceError(f"cannot {action} from a recording preview callback")
+
+    @contextmanager
+    def _preview(self):
+        # A preview runs on the recorder's thread without its right to drain.
+        self._in_preview = True
+        try:
+            yield
+        finally:
+            self._in_preview = False
 
     def _ensure_not_recording(self, action: str) -> None:
         if self._recording_owner is not None:

@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timezone
 
 from ._firmware_journal import atomic_json, journal_path, read_journal
-from ._firmware_package import FirmwareError, RUNNING_SHA, load_bundle, resolve_policy, read_json
+from ._firmware_package import FirmwareError, load_bundle, resolve_policy, read_json
 from ._firmware_protocol import basic_health, compare_preserved, snapshot, transfer, read_identity
 from ._ownership import usb_identity
 from ._usb import _open_serial_locked, list_candidates
@@ -55,11 +55,13 @@ def recovery_state(policy, devices, *, wait=True):
         if entry:
             if entry['state'] == 'needs_attention':
                 raise FirmwareError(f"{device['serial']}: preservation failure needs investigation; original backup retained")
-            if entry['target_sha256'] != RUNNING_SHA:
-                raise FirmwareError('recovery journal has a different firmware target')
-            if entry['state'] == 'pending' and entry.get('policy_sha256') != policy.sha256:
-                raise FirmwareError('pending attempt requires the original policy')
-            pending |= entry['state'] == 'pending'
+            # A completed earlier update is history, not a pending transaction.
+            if entry['state'] == 'pending':
+                if entry['target_sha256'] != policy.target_sha256:
+                    raise FirmwareError('recovery journal has a different firmware target')
+                if entry.get('policy_sha256') != policy.sha256:
+                    raise FirmwareError('pending attempt requires the original policy')
+                pending = True
         saved[key] = entry
     if pending and wait:
         emit(phase='quiet', serial='pending devices', seconds=QUIET_SECONDS)
@@ -75,7 +77,7 @@ def run_compatible(policy, candidates, attempt, *, serials=None, count=None):
     No allowlist is created. The migration eligibility is checked by snapshot()
     for every selected device before the first FW BEGIN.
     """
-    load_bundle(policy.bundle)
+    load_bundle(policy.bundle, expect=policy.expected_bundle)
     recovery_state(policy, candidates)  # Never send discovery text into binary OTA.
     discovered = []
     for candidate in candidates:
@@ -102,7 +104,7 @@ def run_compatible(policy, candidates, attempt, *, serials=None, count=None):
 
 
 def run(policy, devices, attempt, *, already_quiet=False):
-    bundle = load_bundle(policy.bundle)
+    bundle = load_bundle(policy.bundle, expect=policy.expected_bundle)
     saved = recovery_state(policy, devices, wait=not already_quiet)
     snapshots = {}
     # All selected identities and preservation baselines must pass before ANY BEGIN.
@@ -111,7 +113,7 @@ def run(policy, devices, attempt, *, already_quiet=False):
         emit(phase='inspect', serial=device['serial'])
         port = _open_serial_locked(find_device(device))
         try:
-            current = snapshot(port, device)
+            current = snapshot(port, device, policy.sources)
             if saved[key] and saved[key]['state'] == 'pending':
                 try:
                     compare_preserved(saved[key]['before'], current)
@@ -130,11 +132,11 @@ def run(policy, devices, attempt, *, already_quiet=False):
         old = saved[key]
         recovering = old is not None and old['state'] == 'pending'
         before = old['before'] if recovering else current
-        needs_write = current['fwinfo']['running_image_sha256'] != RUNNING_SHA
+        needs_write = current['fwinfo']['running_image_sha256'] != policy.target_sha256
         entry = {'schema': 1, 'identity': key, 'serial': device['serial'],
                  'usb_serial': device['usb_serial'], 'state': 'pending',
                  'attempt': attempt, 'policy_id': policy.policy_id, 'policy_sha256': policy.sha256,
-                 'target_sha256': RUNNING_SHA, 'before': before, 'updated_at': now(),
+                 'target_sha256': policy.target_sha256, 'before': before, 'updated_at': now(),
                  'preservation_compared': recovering or needs_write}
         # Save before opening for write: lost READY, killed process and blocked
         # close must all leave a recoverable pending marker.
@@ -145,7 +147,7 @@ def run(policy, devices, attempt, *, already_quiet=False):
             try:
                 # Close/reopen can cross a cable swap or external reset. Recheck
                 # identity/config and source hash immediately before erasing OTA.
-                fresh = snapshot(port, device)
+                fresh = snapshot(port, device, policy.sources)
                 compare_preserved(before, fresh)
                 if fresh['fwinfo'] != current['fwinfo']:
                     raise FirmwareError('running image changed between preflight and transfer')
@@ -166,8 +168,8 @@ def run(policy, devices, attempt, *, already_quiet=False):
                 port = None
                 try:
                     port = _open_serial_locked(find_device(device))
-                    current = snapshot(port, device)
-                    if current['fwinfo']['running_image_sha256'] != RUNNING_SHA:
+                    current = snapshot(port, device, policy.sources)
+                    if current['fwinfo']['running_image_sha256'] != policy.target_sha256:
                         # If COMMIT was never received, this may still be the old
                         # image. Do not write or keep sending recovery commands.
                         raise FirmwareError('automatic reboot did not produce the approved image; rerun preparation after recovery')
@@ -187,8 +189,8 @@ def run(policy, devices, attempt, *, already_quiet=False):
         emit(phase='verify', serial=device['serial'])
         port = _open_serial_locked(find_device(device))
         try:
-            current = snapshot(port, device)
-            if current['fwinfo']['running_image_sha256'] != RUNNING_SHA:
+            current = snapshot(port, device, policy.sources)
+            if current['fwinfo']['running_image_sha256'] != policy.target_sha256:
                 raise FirmwareError('target image is not running')
             try:
                 compare_preserved(before, current)
@@ -204,7 +206,7 @@ def run(policy, devices, attempt, *, already_quiet=False):
                 atomic_json(journal_path(key), entry)
                 raise
             # Health check starts/stops streams; ensure it left persistent values intact.
-            final = snapshot(port, device)
+            final = snapshot(port, device, policy.sources)
             try:
                 compare_preserved(before, final)
             except FirmwareError:

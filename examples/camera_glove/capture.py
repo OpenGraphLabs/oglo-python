@@ -248,8 +248,7 @@ class WebcamCapture:
 def record_glove(glove, output, seconds, start, stop, entry, root):
     """One glove's episode on its own thread; the stream is stopped whichever way it ends.
 
-    ``oglo.record`` leaves the stream running when it returns, and resumes it before it
-    raises. A glove nobody reads must not be left like that: Linux buffers 4095 bytes
+    Keep the device quiet until a reader is ready again. Linux buffers 4095 bytes
     per tty (~85 ms of stream), then throttles the device, and the next command written
     to it wedges the firmware until a replug. The peer glove finishing, the video check
     and the caller's error handling all take longer than that, so the stop happens here.
@@ -258,7 +257,7 @@ def record_glove(glove, output, seconds, start, stop, entry, root):
     try:
         calibration = json.loads((root / entry["calibration"]).read_text(encoding="utf-8"))
         episode = oglo.record(output, seconds=seconds, glove=glove, stop_event=stop,
-                              calibration=calibration)
+                              calibration=calibration, resume_stream=False)
         entry["episode"] = episode.relative_to(root).as_posix()
         glove.stop()
         return episode

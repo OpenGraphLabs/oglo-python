@@ -142,7 +142,10 @@ def _cmd_firmware(args):
             raise ValueError('enable/disable/status do not accept device or policy options')
         if args.action != 'status':
             configure_auto_update(args.action == 'enable')
-        print(json.dumps({'automatic_updates': auto_update_enabled(), 'target_firmware': VERSION,
+        policy = resolve_policy()
+        print(json.dumps({'automatic_updates': auto_update_enabled(),
+                          'target_firmware': policy.target_version if policy else None,
+                          'bundled_firmware': VERSION,
                           'environment': sys.prefix, 'device_registration_required': False,
                           'legacy_policy_override': bool(__import__('os').environ.get('OGLO_FIRMWARE_POLICY'))}, indent=2))
         return 0
@@ -316,14 +319,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = p.parse_args(argv)
     try:
         return args.func(args)
-    except KeyboardInterrupt:
-        return 130
-    except Exception as exc:
-        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+    except (Exception, KeyboardInterrupt) as exc:
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        if not interrupted:
+            print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        published = getattr(exc, "published_path", None)
         partial = getattr(exc, "partial_episode", None)
-        if partial is not None:
-            print(f"partial episode saved at: {partial}", file=sys.stderr)
-        return 1
+        if published is not None:
+            print(f"complete episode saved at: {published}", file=sys.stderr)
+        elif partial is not None:
+            print(f"partial episode directory: {partial}", file=sys.stderr)
+        return 130 if interrupted else 1
 
 
 if __name__ == "__main__":

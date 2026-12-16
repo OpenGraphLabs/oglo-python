@@ -8,6 +8,7 @@ Read each hand on its own thread so the slower hand does not throttle the other.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from threading import Event
 
 import oglo
@@ -21,12 +22,18 @@ episodes = {}
 
 
 def capture(glove):
+    # Leave each hand quiet while waiting for its peer.
     try:
-        return oglo.record(f"out/{glove.info.side}", 60, glove=glove, stop_event=stop)
-    finally:
-        # record() resumes caller-owned gloves. Do not leave one transmitting
-        # while waiting for its peer or replaying the saved files.
-        glove.stop()
+        episode = oglo.record(f"out/{glove.info.side}", 60, glove=glove,
+                              stop_event=stop, resume_stream=False)
+    except BaseException:
+        stop.set()
+        # A disconnected glove may reject stop too. Keep the original error.
+        with suppress(Exception):
+            glove.stop()
+        raise
+    glove.stop()
+    return episode
 
 
 try:

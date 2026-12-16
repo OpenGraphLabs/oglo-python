@@ -166,9 +166,11 @@ def check_glove(candidate, expected: str) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--expect', default=pkg.VERSION,
-                        help='firmware every glove must end on (default: the bundled release)')
+    parser.add_argument('--expect',
+                        help='firmware every glove must end on (default: the selected signed release)')
     args = parser.parse_args(argv)
+    if args.expect is None:
+        args.expect = (pkg.resolve_policy() or pkg.current_policy()).target_version
 
     banner('ENVIRONMENT')
     print(f'SDK                 : {oglo.__version__}')

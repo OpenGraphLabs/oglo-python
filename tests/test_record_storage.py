@@ -1,5 +1,6 @@
 """Disk stalls must not stall acquisition or silently become complete episodes."""
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 import json
 import threading
 import time
@@ -124,11 +125,18 @@ def test_worker_io_failure_cannot_publish_a_complete_episode(tmp_path, monkeypat
 
 def test_publication_waits_for_pending_chunks(tmp_path, monkeypatch):
     entered, release = block_chunks(monkeypatch)
-    g = glove(n=0)
+    g = glove(n=4, hz=250)
     rec = Recorder(g, tmp_path / "ep_0001", chunk_samples=1)
     try:
-        add(rec, 0)
-        add(rec, 1)
+        g._t._s.chunk = 8192
+        rec.status_start = asdict(g.status())
+        rec.dropped_start = g.dropped
+        batch = g.read_batch()
+        for name, samples in batch.as_dict().items():
+            for sample in samples[:2]:
+                getattr(rec, "add_" + name)(sample)
+        rec.status_end = asdict(g.status())
+        rec.dropped_end = g.dropped
         assert entered.wait(2)
         with ThreadPoolExecutor(max_workers=1) as pool:
             finishing = pool.submit(rec.write)
@@ -139,6 +147,7 @@ def test_publication_waits_for_pending_chunks(tmp_path, monkeypatch):
                 release.set()
             finishing.result(timeout=5)
         assert json.loads((rec.dir / "meta.json").read_text())['complete'] is True
+        assert replay(rec.dir).summary()["complete"]
         rows = [json.loads(line) for line in (rec.dir / "tactile_left.jsonl").read_text().splitlines()]
         assert [r["oglo"]["seq"] for r in rows] == [0, 1]
     finally:
@@ -157,7 +166,7 @@ def test_record_keeps_polling_while_chunks_are_blocked(tmp_path, monkeypatch):
     monkeypatch.setattr(module, 'Recorder', lambda g, path, **kw: original_recorder(g, path, chunk_samples=2, **kw))
 
     class Device:
-        dropped = {}
+        dropped = baseline.dropped
 
         def __init__(self):
             self.info = info
@@ -195,3 +204,4 @@ def test_record_keeps_polling_while_chunks_are_blocked(tmp_path, monkeypatch):
     meta = json.loads((episode/'meta.json').read_text())
     assert meta['complete'] is True and meta['stop_reason'] == 'cancelled'
     assert meta['counts'] == dict(tactile=5, imu=5, mag=5)
+    assert replay(episode).summary()["complete"]

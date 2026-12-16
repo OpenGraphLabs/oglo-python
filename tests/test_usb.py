@@ -248,6 +248,125 @@ def test_malformed_tag_header_is_counted_while_ascii_stream_preamble_is_ignored(
     assert t.dropped.malformed_usb == 1
 
 
+class _QueuedSerial(FakeSerial):
+    """A timed read would wait if asked for more than the queued bytes."""
+
+    def __init__(self):
+        super().__init__(CFG_V6, stream=b"")
+        self.chunk = 8192
+        self.sizes = []
+        self.next_arrival = b""
+        self.no_queue_info = False
+
+    @property
+    def in_waiting(self):
+        if self.no_queue_info:
+            raise OSError("queue depth unavailable")
+        return len(self._out)
+
+    def read(self, size=1):
+        self.sizes.append(size)
+        if self.next_arrival:
+            self._out += self.next_arrival
+            self.next_arrival = b""
+        return super().read(size)
+
+
+@pytest.mark.parametrize("queued", [True, False])
+def test_poll_does_not_wait_for_a_full_timeout_after_usb_data_arrives(queued):
+    s = _QueuedSerial()
+    t = UsbTransport(s)
+    t.read_config(interval=0.01, drain=0)
+    t.start()
+    s.sizes.clear()
+    burst = tagged_burst(2)
+    if queued:
+        s._out += burst
+    else:
+        s.next_arrival = burst
+    packets = t.poll()
+    assert s.sizes == ([len(burst)] if queued else [1, len(burst) - 1])
+    assert [p.seq for p in packets if isinstance(p, w.TactilePacket)] == [0, 1]
+    assert not s._out
+
+
+def test_poll_caps_read_size_preserves_partial_headers_and_waits_once_when_idle():
+    s = _QueuedSerial()
+    t = UsbTransport(s)
+    t.read_config(interval=0.01, drain=0)
+    t.start()
+    s.sizes.clear()
+    assert t.poll() == []
+    assert s.sizes == [1]
+    s.next_arrival = tagged_burst(2)
+    assert t.poll(13) == []
+    assert s.sizes[1:] == [1, 12]
+    packets = []
+    while s._out:
+        packets.extend(t.poll(13))
+    assert max(s.sizes) <= 13
+    assert [p.seq for p in packets if isinstance(p, w.TactilePacket)] == [0, 1]
+    assert t.dropped.malformed_usb == 0
+
+
+def test_poll_queue_query_error_preserves_serial_fallback_and_disconnect(monkeypatch):
+    s = _QueuedSerial()
+    t = UsbTransport(s)
+    t.read_config(interval=0.01, drain=0)
+    t.start()
+    s.no_queue_info = True
+    s._out += tagged_burst(1)
+    assert any(isinstance(p, w.TactilePacket) for p in t.poll())
+
+    def unplugged(size):
+        raise OSError("unplugged")
+
+    monkeypatch.setattr(s, "read", unplugged)
+    with pytest.raises(_usb.DisconnectedError):
+        t.poll()
+
+
+@pytest.mark.parametrize("chunk", [1, 3, 13, 8192])
+def test_rejected_stream_start_is_reported_before_a_stall_and_can_retry(chunk):
+    s = FakeSerial(CFG_V6, stream=b"")
+    t = UsbTransport(s)
+    t.read_config(interval=0.01, drain=0)
+    s.chunk = chunk
+    t.start()
+    s._out += b"\r\n#ERR tx_busy\r\n"
+    with pytest.raises(UsbError, match="STREAM TAG ON.*tx_busy"):
+        while s._out:
+            t.poll()
+    assert not t._streaming
+    t.start()
+    s._out += tagged_burst(2)
+    packets = []
+    while s._out:
+        packets.extend(t.poll())
+    assert [p.seq for p in packets if isinstance(p, w.TactilePacket)] == [0, 1]
+
+
+@pytest.mark.parametrize("chunk", [1, 2, 16, 8192])
+@pytest.mark.parametrize("prefix", [b"", b"#STREAM tag on\r\n"])
+def test_start_reply_and_first_packet_can_share_a_read_without_scanning_payload(prefix, chunk):
+    s = FakeSerial(CFG_V6, stream=b"")
+    t = UsbTransport(s)
+    t.read_config(interval=0.01, drain=0)
+    t.start()
+    s.chunk = chunk
+    burst = bytearray(tagged_burst(2))
+    # A payload can contain any byte pattern, even a complete error line.
+    line = b"\n#ERR tx_busy\r\n"
+    burst[20:20 + len(line)] = line
+    s._out += prefix + burst
+    packets = []
+    while s._out:
+        packets.extend(t.poll())
+    assert [p.seq for p in packets if isinstance(p, w.TactilePacket)] == [0, 1]
+    assert len(packets) == len(w.iter_tagged(bytes(burst))[0])
+    assert t.dropped.malformed_usb == 0
+
+
 def test_plain_usb_preamble_does_not_increment_malformed_counter():
     s = FakeSerial(CFG_V6, stream=b"#STREAM TAG on\r\n" + tagged_burst(1))
     t = UsbTransport(s)

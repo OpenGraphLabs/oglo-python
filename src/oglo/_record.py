@@ -13,17 +13,20 @@ import queue
 import shutil
 import threading
 import time
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict
 from numbers import Real
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional
 from uuid import uuid4
 
-from ._frame import Frame, ImuSample, MagSample
 from ._config import _fw_at_least
+from ._frame import Frame, ImuSample, MagSample
 from ._jsonl import (make_row, stream_filename, baseline_for, calibration_document,
                      derive_clean, validate_clock)
+from ._replay import Episode, ReplayError
+from ._wire import classify_seq
 
 SCHEMA = 3
 _STREAM_STALL_TIMEOUT_S = 5.0
@@ -131,6 +134,10 @@ class _Buffer:
         self._sealed = False
         self._writer = writer
         self.missing_raw = 0
+        self._seq: Optional[int] = None
+        self._device_us: Optional[int] = None
+        self._host_ns: Optional[int] = None
+        self.timeline_error: Optional[str] = None
 
     @property
     def live_samples(self) -> int:
@@ -158,10 +165,36 @@ class _Buffer:
             "host_t": host_t, "host_t_ns": host_t_ns,
             "host_received_ns": host_received_ns, "dropped": dropped,
         }, a, b, raw, clock_domain=self.clock_domain, uncertainty_ns=self.uncertainty_ns)
+        sample = row["oglo"]
+        transition = classify_seq(self._seq, sample["seq"])
+        # These invariants apply to partial replay too. Reject a malformed row
+        # before appending it, leaving the accepted prefix intact.
+        if self._seq is not None and transition.missing != sample["dropped"]:
+            raise RecordError(
+                f"{self.name} row {self.n} sequence transition requires "
+                f"dropped={transition.missing}, got {sample['dropped']}"
+            )
+        if (sample["device_time_us"] & 0xFFFFFFFF) != sample["t_us"]:
+            raise RecordError(f"{self.name} t_us disagrees with device_time_us")
+        if (sample["host_t_ns"] != sample["host_received_ns"]
+                or abs(sample["host_t"] - sample["host_t_ns"] / 1e9) > 1e-9
+                or (self._host_ns is not None and sample["host_t_ns"] < self._host_ns)):
+            raise RecordError(f"{self.name} row {self.n} has inconsistent host timestamps")
         line = json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n"
         if self.live_samples == self.cap:
             self._flush()
         self._rows.append(line)
+        # Keep anomalous wire data for diagnosis. Only a complete episode
+        # promises a continuous timeline. Compare unwrapped, per-stream clocks.
+        if self.timeline_error is None:
+            if self._device_us is not None and sample["device_time_us"] < self._device_us:
+                self.timeline_error = f"{self.name} device_time_us moved backward at row {self.n}"
+            elif sample["dropped"] or transition.kind in ("duplicate", "backward"):
+                self.timeline_error = f"{self.name} sequence discontinuity at row {self.n}"
+        if transition.kind in ("first", "forward", "wrap"):
+            self._seq = sample["seq"]
+        self._device_us = sample["device_time_us"]
+        self._host_ns = sample["host_t_ns"]
         if self.name != "tactile" and raw is None:
             self.missing_raw += 1
         self.n += 1
@@ -240,12 +273,16 @@ class Recorder:
         self.begin_capture()
 
     def begin_capture(self) -> None:
-        """Publish the fail-closed episode marker before reading capture rows."""
+        """Start the measurement clock after any blocking storage preparation."""
         if self._ended_wall is not None:
             raise RecordError("cannot add samples after the capture end was marked")
         if self._started_wall is None:
+            self.prepare()
             self._started_wall = time.time()
             self._started_mono = time.monotonic()
+
+    def prepare(self) -> None:
+        """Reserve a fail-closed marker while the transport is still quiet."""
         if not self._marker_published:
             # Publish before the first row can spill into hidden disk chunks. A
             # process/power failure then leaves an explicitly incomplete episode,
@@ -279,6 +316,7 @@ class Recorder:
         stage = self._work / f"publish-{uuid4().hex}"
         hidden_meta = self.dir / f".meta.json.{uuid4().hex}.stage"
         meta: Optional[Dict[str, Any]] = None
+        rejection = None
         try:
             self.finish_capture()
             self._writer.close()
@@ -317,6 +355,20 @@ class Recorder:
                              stage / filename, self.baseline, self.info.stream_thr)
                 files.append(filename)
             _atomic_text(stage / "meta.json", json.dumps(meta, indent=1) + "\n")
+            if complete:
+                # Episode opens only metadata and calibration. Stream rows were
+                # checked incrementally, so this stays bounded even for long runs.
+                try:
+                    Episode(stage)
+                    for buffer in (self._t, self._i, self._m):
+                        if buffer.timeline_error:
+                            raise ReplayError(buffer.timeline_error)
+                        if buffer.missing_raw:
+                            raise ReplayError(f"missing raw {buffer.name} samples")
+                except ReplayError as exc:
+                    rejection = f"recording failed replay validation: {exc}"
+                    meta.update(complete=False, stop_reason="device_health", error=rejection)
+                    _atomic_text(stage / "meta.json", json.dumps(meta, indent=1) + "\n")
 
             # Publish data files first and the authoritative metadata last. If any
             # replace fails, the marker remains complete=false and replay cannot
@@ -367,6 +419,10 @@ class Recorder:
         for buffer in (self._t, self._i, self._m):
             buffer.seal()
         self._finalized = True
+        if rejection is not None:
+            failure = RecordError(rejection)
+            failure.partial_episode = self.dir
+            raise failure
         return self.dir
 
     def _meta(self) -> Dict[str, Any]:
@@ -467,7 +523,8 @@ def record(path: Any, seconds: Optional[float] = None, *, glove: Any = None,
            serial: Optional[str] = None, stop_event: Optional[threading.Event] = None,
            calibration: Optional[Dict[str, Any]] = None,
            clock_domain: str = "local_host", uncertainty_ns: int = 500_000,
-           on_tactile: Optional[Callable[[Frame], None]] = None) -> Path:
+           on_tactile: Optional[Callable[[Frame], None]] = None,
+           resume_stream: bool = True) -> Path:
     """Capture an episode. Returns the directory written.
 
     With no `glove`, one is opened and closed for you. `seconds=None` records until
@@ -486,6 +543,10 @@ def record(path: Any, seconds: Optional[float] = None, *, glove: Any = None,
     ``on_tactile`` observes only the newest frame in each drained batch after
     the recorder accepts all rows. It is for lossy live previews, not a second
     recording stream. Callback errors are ignored to protect capture.
+
+    A supplied glove resumes streaming by default. Pass ``resume_stream=False``
+    when no reader is ready during postprocessing. The next sample request
+    will start a fresh stream.
     """
     if seconds is not None and (
         isinstance(seconds, bool)
@@ -498,8 +559,11 @@ def record(path: Any, seconds: Optional[float] = None, *, glove: Any = None,
         raise TypeError("stop_event must be a threading.Event or None")
     if on_tactile is not None and not callable(on_tactile):
         raise TypeError("on_tactile must be callable or None")
+    if not isinstance(resume_stream, bool):
+        raise TypeError("resume_stream must be a boolean")
     validate_clock(clock_domain, uncertainty_ns)
     own = glove is None
+    resume = resume_stream and not own
     if own:
         from . import connect
 
@@ -511,60 +575,29 @@ def record(path: Any, seconds: Optional[float] = None, *, glove: Any = None,
         if begin_recording is not None:
             begin_recording()
             recording_guard = True
-        if calibration is None:
-            read_calibration = getattr(glove, "_read_recording_calibration", None)
-            if read_calibration is not None:
-                calibration = read_calibration()
-            elif hasattr(glove, "send"):
-                reply = glove.send("GET ZERO", expect="#TZERO ", timeout=4.0)
-                calibration = json.loads(reply.removeprefix("#TZERO "))
-        baseline_for(glove.info, calibration)
-
+        # A preview may already be streaming. Keep it quiet through preflight,
+        # directory creation and the initial durable marker, then resume without
+        # resetting its lifetime loss counters. Idle gloves start only afterwards.
+        pause = getattr(glove, "_paused", None)
+        live = pause is not None and getattr(glove, "_started", False)
         try:
-            start_status = glove.status()
-        except Exception as exc:
-            raise RecordError(f"refusing to record without a readable device status: {exc}") from exc
-        start_issues = _status_issues(start_status, has_mag=bool(glove.info.has_mag))
-        if start_issues:
-            raise RecordError(
-                "refusing to record while device health is bad: " + ", ".join(start_issues)
-            )
-
-        # Establish the acquisition-session boundary before snapshotting host loss
-        # counters. A stopped Glove resets its transport counters on start; taking
-        # the snapshot first would make the later value look as if it ran backward.
-        if hasattr(glove, "start"):
-            glove.start()
-
-        target = next_episode_dir(Path(path))
-        rec = Recorder(glove, target, calibration=calibration,
-                       clock_domain=clock_domain, uncertainty_ns=uncertainty_ns)
-        rec.status_start = asdict(start_status)
-        rec.dropped_start = dict(getattr(glove, "dropped", {}) or {})
-
-        def publish(*, complete: bool, error: Optional[str] = None,
-                    stop_reason: str) -> Path:
-            """Seal files while a real Glove is quiet, then resume a fresh stream.
-
-            Finalization and fsync can take long enough on a Raspberry Pi SD card
-            for an active transport to overflow.  It also leaves stale post-capture
-            samples in the public queues.  Custom glove adapters without the SDK's
-            private pause context keep their existing behaviour.
-            """
-            pause = getattr(glove, "_paused", None)
-            if pause is None:
-                return rec.write(
-                    complete=complete, error=error, stop_reason=stop_reason
-                )
-            with pause(resume=not own):
-                return rec.write(
-                    complete=complete, error=error, stop_reason=stop_reason
-                )
-        try:
+            with pause() if live else nullcontext():
+                start_status, calibration = _prepare_recording(glove, calibration)
+                target = next_episode_dir(Path(path))
+                rec = Recorder(glove, target, calibration=calibration,
+                               clock_domain=clock_domain, uncertainty_ns=uncertainty_ns)
+                rec.status_start = asdict(start_status)
+                rec.prepare()
+            if hasattr(glove, "start"):
+                glove.start()
+            # A stopped Glove resets transport counters on start.
+            rec.dropped_start = dict(getattr(glove, "dropped", {}) or {})
             rec.begin_capture()
         except BaseException:
-            _discard_empty_reservation(target, rec)
+            if rec is not None:
+                _discard_empty_reservation(rec.dir, rec)
             raise
+        preview = getattr(glove, "_preview", nullcontext)
         add = {"tactile": rec.add_tactile, "imu": rec.add_imu, "mag": rec.add_mag}
 
         def drain_once() -> List[str]:
@@ -578,9 +611,10 @@ def record(path: Any, seconds: Optional[float] = None, *, glove: Any = None,
                     fn(item)
             if on_tactile is not None and ready["tactile"]:
                 try:
-                    # The preview observes the newest sample after all rows have
-                    # been recorded. It never reads the glove or blocks capture.
-                    on_tactile(ready["tactile"][-1])
+                    # The preview runs inline after all rows in this batch have
+                    # been accepted. It cannot consume samples from the glove.
+                    with preview():
+                        on_tactile(ready["tactile"][-1])
                 except Exception:
                     pass
             return [name for name, items in ready.items() if items]
@@ -625,120 +659,9 @@ def record(path: Any, seconds: Optional[float] = None, *, glove: Any = None,
         except KeyboardInterrupt:
             stop_reason = "keyboard_interrupt"
         except BaseException as exc:
-            rec.finish_capture()
-            rec.dropped_end = dict(getattr(glove, "dropped", {}) or {})
-            try:
-                rec.status_end = asdict(glove.status())
-            except Exception as status_exc:
-                rec.status_end = {"error": f"{type(status_exc).__name__}: {status_exc}"}
-            if rec.has_data:
-                try:
-                    rec.write(complete=False, error=f"{type(exc).__name__}: {exc}",
-                              stop_reason="error")
-                    try:
-                        setattr(exc, "partial_episode", target)
-                    except Exception:
-                        pass
-                except Exception as save_exc:
-                    failure = RecordError(
-                        f"capture failed ({exc}) and the partial episode could not be saved: {save_exc}"
-                    )
-                    failure.partial_episode = target
-                    raise failure from exc
-            else:
-                _discard_empty_reservation(target, rec)
-            raise
-        rec.finish_capture()
-        rec.dropped_end = dict(getattr(glove, "dropped", {}) or {})
-        try:
-            end_status = glove.status()
-            rec.status_end = asdict(end_status)
-        except BaseException as exc:
-            message = f"capture ended but final device status could not be read: {exc}"
-            if rec.has_data:
-                rec.status_end = {"error": f"{type(exc).__name__}: {exc}"}
-                rec.write(complete=False, error=message, stop_reason="status_error")
-                try:
-                    setattr(exc, "partial_episode", target)
-                except Exception:
-                    pass
-            else:
-                _discard_empty_reservation(target, rec)
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise
-            failure = RecordError(message)
-            failure.partial_episode = target
-            raise failure from exc
-
-        device_drops = max(0, end_status.tag_dropped - start_status.tag_dropped)
-        short_writes = max(0, end_status.tag_short_writes - start_status.tag_short_writes)
-        deadline_misses = max(0, end_status.deadline_misses - start_status.deadline_misses)
-        device_reset = end_status.uptime_ms < start_status.uptime_ms
-        end_issues = _status_issues(end_status, has_mag=bool(glove.info.has_mag))
-        if device_drops:
-            end_issues.append(f"new_tag_dropped={device_drops}")
-        if short_writes and not _fw_at_least(glove.info.fw_rev, (0, 9, 16)):
-            end_issues.append(f"new_tag_short_writes={short_writes}")
-        if deadline_misses:
-            end_issues.append(f"new_deadline_misses={deadline_misses}")
-        if device_reset:
-            end_issues.append("device_reset=true")
-
-        # A nominally successful capture must contain every fitted stream. There is
-        # deliberately no ultra-short exception: asking for a duration too short to
-        # observe one sample of each sensor is not evidence of a complete episode.
-        missing_streams = []
-        if not len(rec._t):
-            missing_streams.append("tactile")
-        if not len(rec._i):
-            missing_streams.append("imu")
-        if glove.info.has_mag and not len(rec._m):
-            missing_streams.append("mag")
-        if missing_streams:
-            end_issues.append("missing_streams=" + ",".join(missing_streams))
-        too_short_to_check = []
-        for name, buffer in (("tactile", rec._t), ("imu", rec._i), ("mag", rec._m)):
-            if name == "mag" and not rec.info.has_mag:
-                continue
-            if 0 < len(buffer) < 2:
-                too_short_to_check.append(f"{name}:{len(buffer)}")
-        if too_short_to_check:
-            end_issues.append(
-                "insufficient_stream_samples=" + ",".join(too_short_to_check)
-            )
-        end_issues.extend(_modality_freshness_issues(rec))
-        for name, buffer in (("imu", rec._i), ("mag", rec._m)):
-            if buffer.missing_raw:
-                end_issues.append(f"missing_raw_{name}={buffer.missing_raw}")
-        if not rec.info.stream_clean and rec.baseline is None:
-            end_issues.append("missing_valid_calibration_for_clean_tactile")
-
-        host_deltas = _counter_deltas(rec.dropped_start or {}, rec.dropped_end or {})
-        for name, value in host_deltas.items():
-            if not _is_strict_loss_counter(name):
-                continue
-            if value is None:
-                end_issues.append(f"host_counter_reset={name}")
-            elif value > 0:
-                end_issues.append(f"host_loss_{name}={value}")
-        if end_issues:
-            message = (
-                "capture ended with unhealthy device state: " + ", ".join(end_issues)
-            )
-            if rec.has_data:
-                publish(complete=False, error=message, stop_reason="device_health")
-                failure = RecordError(message)
-                failure.partial_episode = target
-                raise failure
-            else:
-                _discard_empty_reservation(target, rec)
-            raise RecordError(message)
-        try:
-            return publish(complete=True, stop_reason=stop_reason)
-        except Exception:
-            if not rec.has_data:
-                _discard_empty_reservation(target, rec)
-            raise
+            return _finish_recording(rec, start_status, resume=resume, stop_reason="error",
+                                     capture_error=exc)
+        return _finish_recording(rec, start_status, resume=resume, stop_reason=stop_reason)
     finally:
         if rec is not None:
             rec._writer.close(check=False)
@@ -746,6 +669,161 @@ def record(path: Any, seconds: Optional[float] = None, *, glove: Any = None,
             glove._end_recording()
         if own:
             glove.close()
+
+
+def _prepare_recording(glove, calibration):
+    """Read a stable calibration and a healthy status before reserving an episode."""
+    if calibration is None:
+        read_calibration = getattr(glove, "_read_recording_calibration", None)
+        if read_calibration is not None:
+            calibration = read_calibration()
+        elif hasattr(glove, "send"):
+            reply = glove.send("GET ZERO", expect="#TZERO ", timeout=4.0)
+            calibration = json.loads(reply.removeprefix("#TZERO "))
+    baseline_for(glove.info, calibration)
+
+    try:
+        start_status = glove.status()
+    except Exception as exc:
+        raise RecordError(f"refusing to record without a readable device status: {exc}") from exc
+    start_issues = _status_issues(start_status, has_mag=bool(glove.info.has_mag))
+    if start_issues:
+        raise RecordError(
+            "refusing to record while device health is bad: " + ", ".join(start_issues)
+        )
+    return start_status, calibration
+
+
+def _fail_recording(rec: Recorder, capture_error: Optional[BaseException], *,
+                    status_error: Optional[BaseException] = None,
+                    issues: Optional[List[str]] = None) -> NoReturn:
+    """Preserve the accepted prefix and the original acquisition error."""
+    if status_error is not None:
+        rec.status_end = {"error": f"{type(status_error).__name__}: {status_error}"}
+    if capture_error is not None:
+        reason, failure = "error", capture_error
+        message = f"{type(capture_error).__name__}: {capture_error}"
+    elif status_error is not None:
+        reason = "status_error"
+        message = f"capture ended but final device status could not be read: {status_error}"
+        failure = (status_error if isinstance(status_error, (KeyboardInterrupt, SystemExit))
+                   else RecordError(message))
+    else:
+        reason = "device_health"
+        message = "capture ended with unhealthy device state: " + ", ".join(issues or [])
+        failure = RecordError(message)
+
+    if rec.has_data:
+        try:
+            rec.write(complete=False, error=message, stop_reason=reason)
+        except Exception as save_error:
+            combined = RecordError(f"{message}; the partial episode could not be saved: {save_error}")
+            combined.partial_episode = rec.dir
+            raise combined from save_error
+        try:
+            failure.partial_episode = rec.dir
+        except Exception:
+            pass
+    else:
+        _discard_empty_reservation(rec.dir, rec)
+    if status_error is not None and failure is not status_error and capture_error is None:
+        raise failure from status_error
+    raise failure
+
+
+def _finish_recording(rec: Recorder, start_status: Any, *, resume: bool, stop_reason: str,
+                      capture_error: Optional[BaseException] = None) -> Path:
+    """Keep the stream stopped from final status through publication, even on error."""
+    rec.finish_capture()
+    glove = rec.glove
+    pause = getattr(glove, "_paused", None)
+    entered = saved = False
+    try:
+        rec.dropped_end = dict(getattr(glove, "dropped", {}) or {})
+        with pause(resume=resume) if pause is not None else nullcontext():
+            entered = True
+            try:
+                end_status = glove.status()
+                rec.status_end = asdict(end_status)
+                issues = _capture_issues(rec, start_status, end_status) if capture_error is None else []
+            except BaseException as exc:
+                _fail_recording(rec, capture_error, status_error=exc)
+            if capture_error is not None or issues:
+                _fail_recording(rec, capture_error, issues=issues)
+            path = rec.write(complete=True, stop_reason=stop_reason)
+            saved = True
+        return path
+    except BaseException as exc:
+        if not entered:
+            # A lost link can prevent even the initial stop. Disk is independent.
+            _fail_recording(rec, capture_error, status_error=exc)
+        if not saved:
+            # Storage errors and incomplete episodes already own their outcome.
+            raise
+        # Only a restart can fail here. Never invalidate or republish the files.
+        failure = exc if isinstance(exc, (KeyboardInterrupt, SystemExit)) else RecordError(
+            f"episode saved at {rec.dir} but streaming could not resume: {exc}"
+        )
+        failure.published_path = failure.partial_episode = rec.dir
+        if failure is exc:
+            raise
+        raise failure from exc
+
+
+def _capture_issues(rec: Recorder, start_status: Any, end_status: Any) -> List[str]:
+    glove = rec.glove
+    device_reset = end_status.uptime_ms < start_status.uptime_ms
+    end_issues = _status_issues(end_status, has_mag=bool(glove.info.has_mag))
+    retry_only = _fw_at_least(glove.info.fw_rev, (0, 9, 16))
+    for name in ("tag_dropped", "tag_short_writes", "deadline_misses"):
+        delta = getattr(end_status, name) - getattr(start_status, name)
+        if delta < 0:
+            end_issues.append(f"device_counter_reset={name}")
+        elif delta and not (name == "tag_short_writes" and retry_only):
+            end_issues.append(f"new_{name}={delta}")
+    if device_reset:
+        end_issues.append("device_reset=true")
+
+    # A nominally successful capture must contain every fitted stream. There is
+    # deliberately no ultra-short exception: asking for a duration too short to
+    # observe one sample of each sensor is not evidence of a complete episode.
+    missing_streams = []
+    if not len(rec._t):
+        missing_streams.append("tactile")
+    if not len(rec._i):
+        missing_streams.append("imu")
+    if glove.info.has_mag and not len(rec._m):
+        missing_streams.append("mag")
+    if missing_streams:
+        end_issues.append("missing_streams=" + ",".join(missing_streams))
+    too_short_to_check = []
+    for name, buffer in (("tactile", rec._t), ("imu", rec._i), ("mag", rec._m)):
+        if buffer.timeline_error:
+            end_issues.append(buffer.timeline_error)
+        if name == "mag" and not rec.info.has_mag:
+            continue
+        if 0 < len(buffer) < 2:
+            too_short_to_check.append(f"{name}:{len(buffer)}")
+    if too_short_to_check:
+        end_issues.append(
+            "insufficient_stream_samples=" + ",".join(too_short_to_check)
+        )
+    end_issues.extend(_modality_freshness_issues(rec))
+    for name, buffer in (("imu", rec._i), ("mag", rec._m)):
+        if buffer.missing_raw:
+            end_issues.append(f"missing_raw_{name}={buffer.missing_raw}")
+    if not rec.info.stream_clean and rec.baseline is None:
+        end_issues.append("missing_valid_calibration_for_clean_tactile")
+
+    host_deltas = _counter_deltas(rec.dropped_start or {}, rec.dropped_end or {})
+    for name, value in host_deltas.items():
+        if not _is_strict_loss_counter(name):
+            continue
+        if value is None:
+            end_issues.append(f"host_counter_reset={name}")
+        elif value > 0:
+            end_issues.append(f"host_loss_{name}={value}")
+    return end_issues
 
 
 def _status_issues(status: Any, *, has_mag: bool) -> List[str]:

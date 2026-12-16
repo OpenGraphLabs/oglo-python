@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +23,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import bench_check  # noqa: E402
 from oglo import Info  # noqa: E402
 from oglo._frame import ImuSample  # noqa: E402
+
+
+@pytest.mark.parametrize("override", [None, "0.9.22"])
+def test_bench_uses_selected_firmware_unless_overridden(monkeypatch, override):
+    from oglo import _firmware_channel
+    selected = SimpleNamespace(target_version="1.2.3")
+    candidate = SimpleNamespace(serial_number="test", device="test")
+    monkeypatch.setattr(bench_check.pkg, "resolve_policy", lambda: selected)
+    monkeypatch.setattr(bench_check.pkg, "auto_update_enabled", lambda: True)
+    monkeypatch.setattr(_firmware_channel, "fetch_current", lambda: None)
+    monkeypatch.setattr(bench_check.oglo, "list_candidates", lambda: [candidate])
+
+    def check(device, expected):
+        assert device is candidate
+        assert expected == (override or selected.target_version)
+        return dict(ok=True, usb="test", why="checked")
+
+    monkeypatch.setattr(bench_check, "check_glove", check)
+    assert bench_check.main(["--expect", override] if override else []) == 0
 
 
 def sample(accel, gyro, *, seq=0, t_us=0):

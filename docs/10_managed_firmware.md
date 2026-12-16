@@ -20,12 +20,19 @@ The channel is consulted at most once per process with a 5 second timeout, so a
 blackholed network delays nothing, and a machine that already fetched a newer
 release keeps using it when offline rather than going backwards.
 
-A glove is also recognised as a legal starting point if it is on the wheel's
-release or on any release this install has itself fetched and verified, so the
-first firmware after an SDK release does not refuse the gloves that SDK updated.
+Preparation pins the selected signed version, application file hash and running
+image hash for the entire attempt. The SDK checks the running image again after
+reboot and uses the same target for recovery and inventory. A device already
+running that image skips transfer. An older reviewed image or a previous release
+verified by this installation can be an update source. A newer running version
+is refused even if this installation has seen it before.
+
+A verified journal from an earlier release allows a new preparation. A pending
+attempt still requires its original target and policy. Keep that journal and
+its original calibration snapshot until recovery finishes.
 
 Automatic updates are **on by default** since `0.1.0rc8.dev3`. Installing puts a
-compatible USB glove on the bundled release before capture, with no flag to
+compatible USB glove on the selected release before capture, with no flag to
 remember. `--no-auto-firmware` installs without it, and
 `python -m oglo firmware disable` turns it off afterwards; `firmware status`
 reports which it is. On Windows the default simply does not engage, because the
@@ -36,9 +43,10 @@ transport.
 
 The SDK uses **hardware and firmware compatibility**, not a lab-specific package
 or a list of glove numbers. The common wheel includes the signed 0.9.25 application
-and verifies its production signature and hashes before opening a device. There
-is no firmware download, browser, login, serial registration or JSON editing during
-normal use. Serial numbers identify the physical device and its saved evidence;
+and verifies the selected release's production signature and hashes before opening
+a device. The SDK can download a newer signed release automatically. Normal use
+requires no manual download, browser, login, serial registration or JSON editing.
+Serial numbers identify the physical device and its saved evidence;
 they do not decide which research lab is allowed to update it.
 
 This is a development prerelease. The prior [Mac bench validation](validation/2026-09-23-managed-firmware.md)
@@ -70,7 +78,13 @@ python -m pip install './oglo-0.1.0rc8.dev6-py3-none-any.whl[firmware]'
 python -m oglo firmware enable
 ```
 
-`enable` validates the bundled firmware and saves a setting for the current user
+`firmware status` shows the selected release in `target_firmware` and the offline
+copy in `bundled_firmware`. With updates disabled and no policy override, the
+target is `null`. Checking an enabled policy can contact the signed channel. It
+does not connect to a glove. The bench check uses the same selected release by
+default and accepts an explicit `--expect` version.
+
+`enable` validates the selected firmware and saves a setting for the current user
 and Python environment. It does not require a device inventory or environment
 variable. A plain SDK install leaves automatic firmware writes off.
 
@@ -104,7 +118,8 @@ left, right = oglo.connect_pair(serials=("OGLO-L-00001", "OGLO-R-00001"))
 These serials select a pair for that call; they are not an update allowlist.
 For one call, `firmware_policy=True` enables the same bundled compatibility rules;
 `firmware_policy=False` disables preparation for that call, including recursive
-connections. `oglo info` and `oglo doctor` never initiate firmware updates. An
+connections. `oglo info`, `oglo doctor` and `oglo acceptance` skip firmware
+preparation even if automatic updates are enabled for ordinary recording. An
 unfinished firmware journal still blocks ordinary capture until it is resolved.
 Windows retains normal SDK support, but automatic firmware updates are not supported.
 

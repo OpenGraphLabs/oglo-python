@@ -244,7 +244,10 @@ def test_watchdog_kills_blocked_io_and_releases_lease(tmp_path, monkeypatch, pha
 def setup_worker(monkeypatch, *, initial_target=False):
     trace = []
     snapshots = {d['serial']: make_snapshot(d, target=initial_target) for d in (DEVICE, RIGHT)}
-    monkeypatch.setattr(worker, 'load_bundle', lambda _: object())
+    def checked_bundle(directory, *, expect):
+        assert expect == (pkg.VERSION, pkg.FILE_SHA, pkg.RUNNING_SHA)
+        return object()
+    monkeypatch.setattr(worker, 'load_bundle', checked_bundle)
     monkeypatch.setattr(worker, 'emit', lambda **e: trace.append(('event', e)))
     monkeypatch.setattr(worker.time, 'sleep', lambda seconds: trace.append(('sleep', seconds)))
     monkeypatch.setattr(worker, 'find_device', lambda d: d['serial'])
@@ -252,7 +255,11 @@ def setup_worker(monkeypatch, *, initial_target=False):
         trace.append(('open', path))
         return SimpleNamespace(serial=path, close=lambda: trace.append(('close', path)))
     monkeypatch.setattr(worker, '_open_serial_locked', open_port)
-    monkeypatch.setattr(worker, 'snapshot', lambda p, d: copy.deepcopy(snapshots[p.serial]))
+    def snapshot(port, device, approved):
+        state = copy.deepcopy(snapshots[port.serial])
+        assert dict(approved)[state['fwinfo']['fw_rev']] == state['fwinfo']['running_image_sha256']
+        return state
+    monkeypatch.setattr(worker, 'snapshot', snapshot)
     monkeypatch.setattr(worker, 'basic_health', lambda p: {'qualification': 'fake'})
     def transfer(p, bundle, progress):
         assert read_journal(worker.identity(next(d for d in (DEVICE, RIGHT) if d['serial'] == p.serial)))['state'] == 'pending'
